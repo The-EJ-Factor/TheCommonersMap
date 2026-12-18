@@ -48,9 +48,9 @@
                         <TextBlock Text="Node Weights (higher = more common)" Foreground="White" Margin="0,0,0,6"/>
                         <StackPanel x:Name="CustomWeightPanel"/>
                         <StackPanel Orientation="Horizontal" Margin="0,2">
-                            <TextBlock Text="RandomEvent (?)" Foreground="White" Width="110"/>
-                            <Slider x:Name="WeightRandomEvent" Minimum="0" Maximum="10" Value="1" Width="90" ValueChanged="WeightSlider_ValueChanged"/>
-                            <TextBlock x:Name="WeightRandomEventLabel" Foreground="White" Width="30"/>
+                            <TextBlock Text="Random (?)" Foreground="White" Width="84" VerticalAlignment="Center"/>
+                            <Slider x:Name="WeightRandomEvent" Minimum="0" Maximum="10" Value="1" Width="66" ValueChanged="WeightSlider_ValueChanged"/>
+                            <TextBlock x:Name="WeightRandomEventLabel" Foreground="White" FontSize="11" Width="56" Margin="4,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>

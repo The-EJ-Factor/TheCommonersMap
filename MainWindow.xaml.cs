@@ -103,6 +103,9 @@ namespace TheCommonersMap
             public bool RandomEventResolved;
             public bool RandomEventRevealed;
             public NodeType RandomEventResolvedType;
+            public LandmarkStyle Style;
+            public bool Loose;
+            public bool Generated;
             public string RandomEventResolvedCustomTypeId;
             public string RandomEventScenario;
 
@@ -140,8 +143,8 @@ namespace TheCommonersMap
         // editable scenario list for Random Event (extend in code)
         class RandomEventScenario
         {
-            public string Text;
-            public double Weight;
+            public string Text { get; set; }
+            public double Weight { get; set; }
 
             public RandomEventScenario(string text, double weight)
             {
@@ -967,57 +970,6 @@ namespace TheCommonersMap
             customNodeTypes.Add(new CustomNodeTypeDefinition { Id = "campfire", Name = "Campfire", Color = "LightSalmon", Weight = 2, RandomEventWeight = 1 });
         }
 
-        private void RefreshCustomWeightControls()
-        {
-            if (CustomWeightPanel == null)
-                return;
-
-            CustomWeightPanel.Children.Clear();
-            customWeightSliders.Clear();
-
-            foreach (CustomNodeTypeDefinition definition in customNodeTypes)
-            {
-                StackPanel row = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Margin = new Thickness(0, 2, 0, 2)
-                };
-
-                row.Children.Add(new TextBlock
-                {
-                    Text = definition.Name,
-                    Foreground = GetBrush(definition.Color),
-                    Width = 110
-                });
-
-                Slider slider = new Slider
-                {
-                    Minimum = 0,
-                    Maximum = advancedSettings.WeightMaximum,
-                    Value = Math.Max(0, Math.Min(advancedSettings.WeightMaximum, definition.Weight)),
-                    Width = 90,
-                    Tag = definition
-                };
-
-                TextBlock label = new TextBlock
-                {
-                    Text = ((int)slider.Value).ToString(),
-                    Foreground = Brushes.White,
-                    Width = 30
-                };
-
-                slider.ValueChanged += (s, e) =>
-                {
-                    definition.Weight = (int)e.NewValue;
-                    label.Text = definition.Weight.ToString();
-                };
-
-                customWeightSliders[definition.Id] = slider;
-                row.Children.Add(slider);
-                row.Children.Add(label);
-                CustomWeightPanel.Children.Add(row);
-            }
-        }
 
         private Brush GetBrush(string color)
         {
@@ -1036,19 +988,6 @@ namespace TheCommonersMap
             UpdateWeightLabels();
         }
 
-        void UpdateWeightLabels()
-        {
-            var pairs = new (Slider slider, TextBlock label)[]
-            {
-        (WeightRandomEvent, WeightRandomEventLabel)
-            };
-
-            foreach (var (slider, label) in pairs)
-            {
-                if (slider == null || label == null) continue;
-                label.Text = ((int)slider.Value).ToString();
-            }
-        }
 
 
         private void RandomizeSeedBtn_Click(object sender, RoutedEventArgs e)
@@ -1374,6 +1313,7 @@ namespace TheCommonersMap
 
             // draw lines (parents -> children)
             var nodes = allLevels.SelectMany(l => l).ToList();
+            ApplyLandmarkTemplates(nodes);
 
             // draw connections
             foreach (var node in nodes)
@@ -1609,125 +1549,7 @@ namespace TheCommonersMap
             (canvas ?? MapCanvas).Children.Add(line);
         }
 
-        private double GetNodeHalfHeight(MapNode node)
-        {
-            if (string.Equals(advancedSettings.NodeShape, "Circle", StringComparison.OrdinalIgnoreCase))
-                return advancedSettings.CircleDiameter / 2;
 
-            if (node.Type == NodeType.Start)
-                return advancedSettings.StartNodeHeight / 2;
-            if (node.Type == NodeType.End)
-                return advancedSettings.EndNodeHeight / 2;
-            return advancedSettings.NormalNodeHeight / 2;
-        }
-
-        void AddNodeButton(MapNode node, Canvas canvas = null, Vector offset = default(Vector), bool forExport = false)
-        {
-            var btn = new Button
-            {
-                Width = advancedSettings.NormalNodeWidth,
-                Height = advancedSettings.NormalNodeHeight,
-                Tag = node,
-                FontWeight = FontWeights.SemiBold,
-                Cursor = System.Windows.Input.Cursors.Hand
-            };
-
-            // style: transparent background so canvas black shows through, border subtle
-            btn.Background = GetBrush(advancedSettings.NodeBackgroundColor);
-            btn.BorderBrush = GetBrush(advancedSettings.NodeOutlineColor);
-            btn.BorderThickness = new Thickness(1);
-            btn.Padding = new Thickness(4, 2, 4, 2);
-
-            string label = NodeLabel(node);
-            btn.Content = label;
-
-            // set text color depending on type
-            btn.Foreground = GetNodeBrush(node);
-
-            if (!forExport)
-            {
-                btn.Click += NodeButton_Click;
-                btn.ContextMenu = BuildNodeContextMenu(node);
-                node.ButtonControl = btn;
-            }
-
-            // special visual for Start and End
-            if (node.Type == NodeType.Start)
-            {
-                btn.BorderBrush = Brushes.Cyan;
-                btn.FontWeight = FontWeights.Bold;
-                btn.Width = advancedSettings.StartNodeWidth;
-                btn.Height = advancedSettings.StartNodeHeight;
-            }
-            else if (node.Type == NodeType.End)
-            {
-                btn.BorderBrush = Brushes.Red;
-                btn.Width = advancedSettings.EndNodeWidth;
-                btn.Height = advancedSettings.EndNodeHeight;
-                btn.FontWeight = FontWeights.Bold;
-            }
-            else if (node.Type == NodeType.RandomEvent)
-            {
-                btn.Content = NodeLabel(node);
-                btn.ToolTip = "Random Event (click to resolve)";
-            }
-
-            if (string.Equals(advancedSettings.NodeShape, "Circle", StringComparison.OrdinalIgnoreCase))
-            {
-                btn.Width = advancedSettings.CircleDiameter;
-                btn.Height = advancedSettings.CircleDiameter;
-
-                ControlTemplate circleTemplate = new ControlTemplate(typeof(Button));
-                FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
-                border.Name = "circleBorder";
-                border.SetValue(Border.CornerRadiusProperty, new CornerRadius(advancedSettings.CircleDiameter / 2));
-                border.SetBinding(Border.BackgroundProperty, new Binding("Background")
-                {
-                    RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
-                });
-                border.SetBinding(Border.BorderBrushProperty, new Binding("BorderBrush")
-                {
-                    RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
-                });
-                border.SetBinding(Border.BorderThicknessProperty, new Binding("BorderThickness")
-                {
-                    RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
-                });
-
-                FrameworkElementFactory content = new FrameworkElementFactory(typeof(ContentPresenter));
-                content.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-                content.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
-                content.SetBinding(ContentPresenter.ContentProperty, new Binding("Content")
-                {
-                    RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
-                });
-                content.SetBinding(ContentPresenter.ContentTemplateProperty, new Binding("ContentTemplate")
-                {
-                    RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
-                });
-                border.AppendChild(content);
-                circleTemplate.VisualTree = border;
-
-                // The custom template has no built-in hover/press look, so add the same
-                // colors the normal square buttons use.
-                Trigger hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-                hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new SolidColorBrush(Color.FromRgb(0xBE, 0xE6, 0xFD)), "circleBorder"));
-                hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(0x3C, 0x7F, 0xB1)), "circleBorder"));
-                Trigger pressedTrigger = new Trigger { Property = System.Windows.Controls.Primitives.ButtonBase.IsPressedProperty, Value = true };
-                pressedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new SolidColorBrush(Color.FromRgb(0xC4, 0xE5, 0xF6)), "circleBorder"));
-                pressedTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(0x2C, 0x62, 0x8B)), "circleBorder"));
-                circleTemplate.Triggers.Add(hoverTrigger);
-                circleTemplate.Triggers.Add(pressedTrigger);
-                btn.Template = circleTemplate;
-            }
-
-            ApplyNodeImage(node, btn);
-
-            Canvas.SetLeft(btn, node.Position.X + offset.X - btn.Width / 2);
-            Canvas.SetTop(btn, node.Position.Y + offset.Y - btn.Height / 2);
-
-            (canvas ?? MapCanvas).Children.Add(btn);
-        }
 
         string NodeLabel(MapNode node)
         {
@@ -1795,17 +1617,6 @@ namespace TheCommonersMap
             }
         }
 
-        private Brush GetNodeBrush(MapNode node)
-        {
-            if (!string.IsNullOrWhiteSpace(node.CustomTypeId))
-            {
-                CustomNodeTypeDefinition customType = FindCustomType(node.CustomTypeId);
-                if (customType != null)
-                    return GetBrush(customType.Color);
-            }
-
-            return TypeColors.ContainsKey(node.Type) ? TypeColors[node.Type] : Brushes.White;
-        }
 
         private CustomNodeTypeDefinition FindCustomType(string id)
         {
@@ -2084,6 +1895,11 @@ namespace TheCommonersMap
         {
             ContextMenu menu = new ContextMenu();
 
+            if (IsLandmark(node))
+                return BuildLandmarkContextMenu(node);
+
+            AddIntegrateItem(menu, node);
+
             AddTypeMenuItem(menu, node, NodeType.RandomEvent);
 
             foreach (CustomNodeTypeDefinition customType in customNodeTypes)
@@ -2303,27 +2119,6 @@ namespace TheCommonersMap
                 node.ButtonControl.Background = Brushes.DarkOrange;
             }
         }
-        private void ResetNodeBorders()
-        {
-            foreach (var node in currentNodes)
-            {
-                if (node.ButtonControl == null)
-                    continue;
-
-                node.ButtonControl.BorderThickness = new Thickness(1);
-
-                if (node.Type == NodeType.Start)
-                    node.ButtonControl.BorderBrush = Brushes.Cyan;
-                else if (node.Type == NodeType.End)
-                    node.ButtonControl.BorderBrush = Brushes.Red;
-                else
-                    node.ButtonControl.BorderBrush = GetBrush(advancedSettings.NodeOutlineColor);
-
-                node.ButtonControl.Background = GetBrush(advancedSettings.NodeBackgroundColor);
-            }
-
-            UpdateWindowTitle();
-        }
         //private void FinishAddConnection(MapNode target)
         //{
         //    MapNode source = pendingAddConnectionNode;
@@ -2434,7 +2229,7 @@ namespace TheCommonersMap
         }
         private void DeleteNode(MapNode node)
         {
-            if (node.Type == NodeType.Start)
+            if (node.Type == NodeType.Start && currentNodes.Count(x => x.Type == NodeType.Start) <= 1)
             {
                 MessageBox.Show("Start cannot be deleted");
                 return;
@@ -2548,7 +2343,7 @@ namespace TheCommonersMap
         }
         private void EditRandomEventsBtn_Click(object sender, RoutedEventArgs e)
         {
-            EditRandomEvents();
+            EditRandomEventsV2();
         }
         void RenameNodeType(NodeType type)
         {
@@ -3066,10 +2861,6 @@ namespace TheCommonersMap
             StackPanel circleDiameterRow = AddAdvancedSetting(panel, boxes, "circleDiameter", "Circle diameter", advancedSettings.CircleDiameter.ToString());
             StackPanel normalWidthRow = AddAdvancedSetting(panel, boxes, "normalWidth", "Normal node width", advancedSettings.NormalNodeWidth.ToString());
             StackPanel normalHeightRow = AddAdvancedSetting(panel, boxes, "normalHeight", "Normal node height", advancedSettings.NormalNodeHeight.ToString());
-            StackPanel startWidthRow = AddAdvancedSetting(panel, boxes, "startWidth", "Start node width", advancedSettings.StartNodeWidth.ToString());
-            StackPanel startHeightRow = AddAdvancedSetting(panel, boxes, "startHeight", "Start node height", advancedSettings.StartNodeHeight.ToString());
-            StackPanel endWidthRow = AddAdvancedSetting(panel, boxes, "endWidth", "End node width", advancedSettings.EndNodeWidth.ToString());
-            StackPanel endHeightRow = AddAdvancedSetting(panel, boxes, "endHeight", "End node height", advancedSettings.EndNodeHeight.ToString());
 
             Action updateAdvancedVisibility = () =>
             {
@@ -3082,10 +2873,6 @@ namespace TheCommonersMap
                 circleDiameterRow.Visibility = boxShape ? Visibility.Collapsed : Visibility.Visible;
                 normalWidthRow.Visibility = boxShape ? Visibility.Visible : Visibility.Collapsed;
                 normalHeightRow.Visibility = boxShape ? Visibility.Visible : Visibility.Collapsed;
-                startWidthRow.Visibility = boxShape ? Visibility.Visible : Visibility.Collapsed;
-                startHeightRow.Visibility = boxShape ? Visibility.Visible : Visibility.Collapsed;
-                endWidthRow.Visibility = boxShape ? Visibility.Visible : Visibility.Collapsed;
-                endHeightRow.Visibility = boxShape ? Visibility.Visible : Visibility.Collapsed;
             };
             lineStyleBox.SelectionChanged += (s, args) => updateAdvancedVisibility();
             shapeBox.SelectionChanged += (s, args) => updateAdvancedVisibility();
@@ -3139,14 +2926,6 @@ namespace TheCommonersMap
                 advancedSettings.NormalNodeWidth = value;
                 if (!TryGetAdvancedValue(boxes, "normalHeight", out value) || value <= 0) return;
                 advancedSettings.NormalNodeHeight = value;
-                if (!TryGetAdvancedValue(boxes, "startWidth", out value) || value <= 0) return;
-                advancedSettings.StartNodeWidth = value;
-                if (!TryGetAdvancedValue(boxes, "startHeight", out value) || value <= 0) return;
-                advancedSettings.StartNodeHeight = value;
-                if (!TryGetAdvancedValue(boxes, "endWidth", out value) || value <= 0) return;
-                advancedSettings.EndNodeWidth = value;
-                if (!TryGetAdvancedValue(boxes, "endHeight", out value) || value <= 0) return;
-                advancedSettings.EndNodeHeight = value;
 
                 advancedSettings.BackgroundColor = boxes["background"].Text.Trim();
                 advancedSettings.NodeBackgroundColor = boxes["nodeBackground"].Text.Trim();
@@ -3216,73 +2995,6 @@ namespace TheCommonersMap
             return bounds;
         }
 
-        private void SaveImageBtn_Click(object sender, RoutedEventArgs e)
-        {
-            if (currentNodes == null || currentNodes.Count == 0)
-            {
-                MessageBox.Show("There is no map to save yet.", "Save Image", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
-
-            SaveFileDialog dialog = new SaveFileDialog
-            {
-                Filter = "PNG Image (*.png)|*.png",
-                DefaultExt = ".png"
-            };
-
-            if (dialog.ShowDialog(this) != true)
-                return;
-
-            try
-            {
-                // Rebuild the whole map on a separate canvas that is exactly the size of the
-                // map, then render that. It is independent of the on-screen canvas, its camera
-                // margin, scrolling, zoom and window size.
-                Rect bounds = GetMapBounds(30);
-                Vector offset = new Vector(-bounds.X, -bounds.Y);
-
-                // 2x resolution for crisp text, capped so huge maps stay renderable.
-                double scale = Math.Min(2.0, 16000.0 / Math.Max(bounds.Width, bounds.Height));
-                int pixelWidth = Math.Max(1, (int)Math.Ceiling(bounds.Width * scale));
-                int pixelHeight = Math.Max(1, (int)Math.Ceiling(bounds.Height * scale));
-
-                Canvas exportCanvas = new Canvas
-                {
-                    Width = pixelWidth / scale,
-                    Height = pixelHeight / scale,
-                    Background = GetBrush(advancedSettings.BackgroundColor)
-                };
-
-                foreach (MapNode node in currentNodes)
-                    foreach (MapNode child in node.Children)
-                        DrawConnection(node, child, exportCanvas, offset);
-
-                foreach (MapNode node in currentNodes)
-                    AddNodeButton(node, exportCanvas, offset, true);
-
-                Size size = new Size(exportCanvas.Width, exportCanvas.Height);
-                exportCanvas.Measure(size);
-                exportCanvas.Arrange(new Rect(size));
-                exportCanvas.UpdateLayout();
-
-                RenderTargetBitmap bitmap = new RenderTargetBitmap(
-                    pixelWidth,
-                    pixelHeight,
-                    96 * scale,
-                    96 * scale,
-                    PixelFormats.Pbgra32);
-                bitmap.Render(exportCanvas);
-
-                PngBitmapEncoder encoder = new PngBitmapEncoder();
-                encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                using (FileStream stream = File.Create(dialog.FileName))
-                    encoder.Save(stream);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("Could not save the image:\n" + ex.Message, "Save Image", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
-        }
 
 
         // Collects everything that belongs in a .cmap file. No dialogs, no disk access,
@@ -3335,6 +3047,9 @@ namespace TheCommonersMap
                 savedNode.RandomEventResolvedCustomTypeId = node.RandomEventResolvedCustomTypeId;
                 savedNode.RandomEventScenario = node.RandomEventScenario;
                 savedNode.RandomEventRevealed = node.RandomEventRevealed;
+                savedNode.Style = node.Style;
+                savedNode.Loose = node.Loose;
+                savedNode.Generated = node.Generated;
 
                 foreach (MapNode child in node.Children)
                 {
@@ -3348,6 +3063,10 @@ namespace TheCommonersMap
 
                 saveData.Nodes.Add(savedNode);
             }
+
+            saveData.Version = SaveVersion;
+            saveData.StartTemplate = startTemplate;
+            saveData.EndTemplate = endTemplate;
 
             saveData.RandomEventSpecialWeight = randomEventSpecialWeight;
             saveData.RandomEventNodeWeight = randomEventNodeWeight;
@@ -3518,93 +3237,7 @@ namespace TheCommonersMap
             return image;
         }
 
-        private void PruneUnusedImages()
-        {
-            HashSet<string> used = new HashSet<string>(
-                customNodeTypes
-                    .Where(x => !string.IsNullOrEmpty(x.ImageId))
-                    .Select(x => x.ImageId));
 
-            foreach (string id in imageStore.Keys.ToList())
-            {
-                if (!used.Contains(id))
-                {
-                    imageStore.Remove(id);
-                    imageCache.Remove(id);
-                }
-            }
-        }
-
-        // Replaces the button's text with the node type's image, if it has one.
-        private void ApplyNodeImage(MapNode node, Button btn)
-        {
-            if (string.IsNullOrWhiteSpace(node.CustomTypeId))
-                return;
-
-            CustomNodeTypeDefinition type = FindCustomType(node.CustomTypeId);
-            if (type == null || string.IsNullOrEmpty(type.ImageId))
-                return;
-
-            BitmapImage image = GetTypeImage(type.ImageId);
-            if (image == null || image.PixelWidth <= 0 || image.PixelHeight <= 0)
-                return;
-
-            bool circle = string.Equals(advancedSettings.NodeShape, "Circle", StringComparison.OrdinalIgnoreCase);
-            bool crop = string.Equals(type.ImageMode, "Crop", StringComparison.OrdinalIgnoreCase);
-
-            // Space inside the 1px border.
-            double innerWidth = Math.Max(1, btn.Width - 2);
-            double innerHeight = Math.Max(1, btn.Height - 2);
-            double imageWidth = image.PixelWidth;
-            double imageHeight = image.PixelHeight;
-
-            double scale;
-            if (crop)
-            {
-                // Smallest size that still covers the whole node: no empty space, centered.
-                scale = Math.Max(innerWidth / imageWidth, innerHeight / imageHeight);
-            }
-            else if (circle)
-            {
-                // Largest size where the whole image (its corners) still fits inside the circle.
-                double diameter = Math.Min(innerWidth, innerHeight);
-                scale = diameter / Math.Sqrt(imageWidth * imageWidth + imageHeight * imageHeight);
-            }
-            else
-            {
-                // Largest size where the whole image fits inside the box.
-                scale = Math.Min(innerWidth / imageWidth, innerHeight / imageHeight);
-            }
-
-            Image picture = new Image
-            {
-                Source = image,
-                Width = imageWidth * scale,
-                Height = imageHeight * scale,
-                Stretch = Stretch.Fill
-            };
-            RenderOptions.SetBitmapScalingMode(picture, BitmapScalingMode.HighQuality);
-            Canvas.SetLeft(picture, (innerWidth - picture.Width) / 2);
-            Canvas.SetTop(picture, (innerHeight - picture.Height) / 2);
-
-            Canvas host = new Canvas
-            {
-                Width = innerWidth,
-                Height = innerHeight,
-                ClipToBounds = true,
-                Background = Brushes.Transparent,
-                IsHitTestVisible = false
-            };
-
-            if (circle)
-                host.Clip = new EllipseGeometry(new Rect(0, 0, innerWidth, innerHeight));
-
-            host.Children.Add(picture);
-
-            btn.Padding = new Thickness(0);
-            btn.Content = host;
-            btn.ToolTip = string.IsNullOrWhiteSpace(node.Name) ? type.Name : node.Name;
-        }
 
 
         private void SaveBtn_Click(object sender, RoutedEventArgs e)
@@ -3652,6 +3285,10 @@ namespace TheCommonersMap
             // Images must be in place before any node buttons are built.
             imageStore = saveData.Images ?? new Dictionary<string, byte[]>();
             imageCache.Clear();
+
+            startTemplate = saveData.StartTemplate;
+            endTemplate = saveData.EndTemplate;
+            loadingVersion = saveData.Version;
 
             advancedSettings = saveData.AdvancedSettings ?? new AdvancedSettings();
             ApplyAdvancedSettingsToControls();
@@ -3764,6 +3401,17 @@ namespace TheCommonersMap
                 node.RandomEventScenario = saved.RandomEventScenario;
                 node.RandomEventRevealed = saved.RandomEventRevealed;
 
+                node.Style = saved.Style;
+                node.Loose = saved.Loose;
+                node.Generated = saved.Generated;
+                if (loadingVersion < 2)
+                {
+                    // older saves: hand-placed nodes sat on level 0 and were never part of a level
+                    if (node.Level == 0 && node.Type != NodeType.Start)
+                        node.Loose = true;
+                    node.Generated = (node.Type == NodeType.Start || node.Type == NodeType.End) && !node.Loose;
+                }
+
                 currentNodes.Add(node);
             }
 
@@ -3872,97 +3520,7 @@ namespace TheCommonersMap
                 MessageBoxImage.Information);
         }
 
-        private void MapCanvas_MouseRightButtonDown(object sender, MouseButtonEventArgs e)
-        {
-            // If the right-click came from a node button,
-            // let that node's context menu handle it.
-            DependencyObject source = e.OriginalSource as DependencyObject;
 
-            while (source != null)
-            {
-                if (source is Button)
-                {
-                    return;
-                }
-
-                source = VisualTreeHelper.GetParent(source);
-            }
-
-            Point position = e.GetPosition(MapCanvas);
-
-            ContextMenu menu = new ContextMenu();
-
-            MenuItem addNodeItem = new MenuItem();
-            addNodeItem.Header = "Add Node";
-
-            MenuItem randomEventItem = new MenuItem();
-            randomEventItem.Header = "Random Event";
-            randomEventItem.Click += delegate
-            {
-                AddManualNode(NodeType.RandomEvent, position);
-            };
-            MenuItem endItem = new MenuItem();
-            endItem.Header = "End";
-            endItem.Click += delegate
-            {
-                AddManualNode(NodeType.End, position);
-            };
-
-            foreach (CustomNodeTypeDefinition customType in customNodeTypes)
-            {
-                MenuItem customItem = new MenuItem
-                {
-                    Header = customType.Name
-                };
-                customItem.Click += delegate
-                {
-                    AddManualCustomNode(customType.Id, position);
-                };
-                addNodeItem.Items.Add(customItem);
-            }
-
-            addNodeItem.Items.Add(randomEventItem);
-            addNodeItem.Items.Add(endItem);
-
-            menu.Items.Add(addNodeItem);
-
-            menu.IsOpen = true;
-
-            e.Handled = true;
-        }
-        private void AddManualNode(NodeType type, Point position)
-        {
-
-            MapNode node = new MapNode();
-
-            node.Type = type;
-            node.Position = position;
-            node.Level = 0;
-            node.Children = new List<MapNode>();
-            node.Parent = null;
-            node.ParentCount = 0;
-            node.Note = "";
-
-            currentNodes.Add(node);
-
-            RefreshMap();
-        }
-
-        private void AddManualCustomNode(string customTypeId, Point position)
-        {
-            MapNode node = new MapNode
-            {
-                Type = NodeType.Battle,
-                CustomTypeId = customTypeId,
-                Position = position,
-                Level = 0,
-                Children = new List<MapNode>(),
-                Note = ""
-            };
-
-            currentNodes.Add(node);
-            RefreshMap();
-        }
 
     }
     public class MapSaveData
@@ -4000,6 +3558,10 @@ namespace TheCommonersMap
 
         public List<RandomEventSaveData> RandomEvents { get; set; }
 
+        public int Version { get; set; }
+        public LandmarkStyle StartTemplate { get; set; }
+        public LandmarkStyle EndTemplate { get; set; }
+
         // Keep this LAST: it is serialized in declaration order, so the (large) base64
         // image data ends up at the bottom of the .cmap file.
         public Dictionary<string, byte[]> Images { get; set; }
@@ -4031,6 +3593,10 @@ namespace TheCommonersMap
         public string RandomEventResolvedCustomTypeId { get; set; }
         public string RandomEventScenario { get; set; }
         public bool RandomEventRevealed { get; set; }
+
+        public LandmarkStyle Style { get; set; }
+        public bool Loose { get; set; }
+        public bool Generated { get; set; }
     }
 
 
