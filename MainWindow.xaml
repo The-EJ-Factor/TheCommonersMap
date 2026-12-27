@@ -32,7 +32,8 @@
 
             <StackPanel Orientation="Horizontal" Margin="8,4" VerticalAlignment="Center">
                 <Button x:Name="EditNodeTypesBtn" Content="Node Types" Margin="0,0,6,0" Click="EditNodeTypesBtn_Click"/>
-                <Button x:Name="EditRandomEventsBtn" Content="Random Events" Click="EditRandomEventsBtn_Click"/>
+                <Button x:Name="EditRandomEventsBtn" Content="Random Events" Margin="0,0,6,0" Click="EditRandomEventsBtn_Click"/>
+                <Button x:Name="GenerationRulesBtn" Content="Generation Rules" Click="GenerationRulesBtn_Click"/>
             </StackPanel>
         </WrapPanel>
 

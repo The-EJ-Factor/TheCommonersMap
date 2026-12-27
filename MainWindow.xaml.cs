@@ -45,6 +45,15 @@ namespace TheCommonersMap
             public int Weight { get; set; }
             public double RandomEventWeight { get; set; }
 
+            // generation rules (0 = no limit)
+            public int MinRow { get; set; }
+            public int MaxRow { get; set; }
+            public int KeepClearOfEnd { get; set; }
+            public int MaxPerRow { get; set; }
+            public int MaxPerMap { get; set; }
+            public int MinPerMap { get; set; }
+            public bool NoRepeatLinked { get; set; }
+
             // Optional image shown instead of text. ImageMode is "Fit" or "Crop".
             public string ImageId { get; set; }
             public string ImageName { get; set; }
@@ -1275,6 +1284,7 @@ namespace TheCommonersMap
 
             // Add End as its own single level (we will use levelsCount = depth+1 for layout)
             var allLevels = new List<List<MapNode>>(levels);
+            ApplyGenerationRules(allLevels);
 
             // layout: compute width per level and set canvas size
             double horizontalSpacing = advancedSettings.HorizontalSpacing;
@@ -3067,6 +3077,7 @@ namespace TheCommonersMap
             saveData.Version = SaveVersion;
             saveData.StartTemplate = startTemplate;
             saveData.EndTemplate = endTemplate;
+            saveData.RowRules = rowRules;
 
             saveData.RandomEventSpecialWeight = randomEventSpecialWeight;
             saveData.RandomEventNodeWeight = randomEventNodeWeight;
@@ -3288,6 +3299,7 @@ namespace TheCommonersMap
 
             startTemplate = saveData.StartTemplate;
             endTemplate = saveData.EndTemplate;
+            rowRules = saveData.RowRules ?? new List<RowRule>();
             loadingVersion = saveData.Version;
 
             advancedSettings = saveData.AdvancedSettings ?? new AdvancedSettings();
@@ -3561,6 +3573,7 @@ namespace TheCommonersMap
         public int Version { get; set; }
         public LandmarkStyle StartTemplate { get; set; }
         public LandmarkStyle EndTemplate { get; set; }
+        public List<RowRule> RowRules { get; set; }
 
         // Keep this LAST: it is serialized in declaration order, so the (large) base64
         // image data ends up at the bottom of the .cmap file.

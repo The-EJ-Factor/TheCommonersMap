@@ -1,0 +1,114 @@
+﻿<Window x:Class="TheCommonersMap.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="The Commoners Map" Height="800" Width="1000"
+        Background="Black">
+    <DockPanel LastChildFill="True">
+        <!-- Top controls -->
+        <WrapPanel DockPanel.Dock="Top" Background="Black" Margin="8" Orientation="Horizontal">
+            <Button x:Name="AdvancedSettingsBtn"
+                    Content="⚙"
+                    ToolTip="Advanced Settings"
+                    FontSize="16"
+                    Width="34"
+                    Height="30"
+                    Margin="4"
+                    Click="AdvancedSettingsBtn_Click"/>
+
+            <StackPanel Orientation="Horizontal" Margin="8,4" VerticalAlignment="Center">
+                <Button x:Name="SaveBtn" Content="Save" ToolTip="Save (Ctrl+S)" Margin="0,0,6,0" Click="SaveBtn_Click" Height="23" Padding="6,0"/>
+                <Button x:Name="SaveAsBtn" Content="Save As" ToolTip="Save As (Ctrl+Shift+S)" Margin="0,0,6,0" Click="SaveAsBtn_Click" Height="23" Padding="6,0"/>
+                <Button x:Name="LoadBtn" Content="Load" ToolTip="Load (Ctrl+O)" Click="LoadBtn_Click" Height="23" Padding="6,0"/>
+            </StackPanel>
+
+            <Button x:Name="SaveImageBtn" Content="Save Image" Click="SaveImageBtn_Click" Height="22" Width="76"/>
+
+            <StackPanel Orientation="Horizontal" Margin="8,4" VerticalAlignment="Center">
+                <TextBlock Foreground="White" VerticalAlignment="Center" Margin="0,0,4,0">Seed</TextBlock>
+                <TextBox x:Name="SeedBox" Width="100" Text="random" Margin="0,0,6,0"/>
+                <Button x:Name="RandomizeSeedBtn" Content="Randomize" Margin="0,0,6,0" Click="RandomizeSeedBtn_Click"/>
+                <Button x:Name="GenerateBtn" Content="Generate" Click="GenerateBtn_Click"/>
+            </StackPanel>
+
+            <StackPanel Orientation="Horizontal" Margin="8,4" VerticalAlignment="Center">
+                <Button x:Name="EditNodeTypesBtn" Content="Node Types" Margin="0,0,6,0" Click="EditNodeTypesBtn_Click"/>
+                <Button x:Name="EditRandomEventsBtn" Content="Random Events" Click="EditRandomEventsBtn_Click"/>
+            </StackPanel>
+        </WrapPanel>
+
+        <!-- Weight controls area -->
+        <Border DockPanel.Dock="Left" BorderBrush="Gray" BorderThickness="0" Background="#0A000000" Padding="6" Width="240">
+            <Grid SizeChanged="Sidebar_SizeChanged">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <ScrollViewer x:Name="WeightScrollViewer" Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalAlignment="Top">
+                    <StackPanel>
+                        <TextBlock Text="Node Weights (higher = more common)" Foreground="White" Margin="0,0,0,6"/>
+                        <StackPanel x:Name="CustomWeightPanel"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,2">
+                            <TextBlock Text="Random (?)" Foreground="White" Width="84" VerticalAlignment="Center"/>
+                            <Slider x:Name="WeightRandomEvent" Minimum="0" Maximum="10" Value="1" Width="66" ValueChanged="WeightSlider_ValueChanged"/>
+                            <TextBlock x:Name="WeightRandomEventLabel" Foreground="White" FontSize="11" Width="56" Margin="4,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+                <Border x:Name="SidebarControls" Grid.Row="1" BorderBrush="#444444" BorderThickness="0,1,0,0" Padding="0,8,0,0">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,2">
+                            <TextBlock Text="Depth" Foreground="White" Width="110" VerticalAlignment="Center"/>
+                            <Slider x:Name="DepthSlider" Minimum="2" Maximum="20" Value="7" TickFrequency="1" IsSnapToTickEnabled="True" Width="90"/>
+                            <TextBlock x:Name="DepthLabel" Foreground="White" Width="30" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,2">
+                            <TextBlock Text="Width" Foreground="White" Width="110" VerticalAlignment="Center"/>
+                            <Slider x:Name="MaxNodesPerLevelSlider" Minimum="1" Maximum="9" Value="6" TickFrequency="1" IsSnapToTickEnabled="True" Width="90"/>
+                            <TextBlock Text="{Binding ElementName=MaxNodesPerLevelSlider, Path=Value, StringFormat=F0}" Foreground="White" Width="30" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,2">
+                            <TextBlock Text="Max Branches" Foreground="White" Width="110" VerticalAlignment="Center"/>
+                            <Slider x:Name="MaxBranchSlider" Minimum="1" Maximum="4" Value="3" TickFrequency="1" IsSnapToTickEnabled="True" Width="90"/>
+                            <TextBlock x:Name="MaxBranchLabel" Foreground="White" Width="30" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,2,0,4">
+                            <TextBlock Text="Linearity" Foreground="White" Width="110" VerticalAlignment="Center"/>
+                            <Slider x:Name="LinearitySlider" Minimum="0" Maximum="1" Value="0.5" TickFrequency="0.1" IsSnapToTickEnabled="True" Width="90" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding ElementName=LinearitySlider, Path=Value, StringFormat=F1}" Foreground="White" Width="30" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+
+
+
+
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- Main scroll + canvas -->
+        <Grid>
+            <ScrollViewer x:Name="MainScroll"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Auto"
+                      Background="Black"
+                      PreviewMouseWheel="MainScroll_PreviewMouseWheel"
+                      PreviewMouseLeftButtonDown="MainScroll_PreviewMouseLeftButtonDown"
+                      PreviewMouseMove="MainScroll_PreviewMouseMove"
+                      PreviewMouseLeftButtonUp="MainScroll_PreviewMouseLeftButtonUp">
+                <Grid>
+                    <!-- We'll host the canvas inside a viewbox-like transform (scale transform for zoom) -->
+                    <Canvas x:Name="MapCanvas"
+                    Background="Black"
+                    MouseRightButtonDown="MapCanvas_MouseRightButtonDown">
+                    </Canvas>
+                </Grid>
+            </ScrollViewer>
+            <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,18" Background="#99000000" Padding="6" CornerRadius="4">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="Zoom" Foreground="White" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <Slider x:Name="ZoomSlider" Minimum="0.4" Maximum="1.8" Value="1.0" Width="120" ValueChanged="ZoomSlider_ValueChanged"/>
+                </StackPanel>
+            </Border>
+        </Grid>
+    </DockPanel>
+</Window>
