@@ -7,6 +7,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -807,11 +808,11 @@ namespace TheCommonersMap
 
         private Brush GetNodeOutline(MapNode node, bool forExport = false)
         {
+            if (!forExport && selectedNodes.Contains(node))
+                return Brushes.DeepSkyBlue;
+
             bool landmark = IsLandmark(node);
             bool customOutline = landmark && node.Style != null && !string.IsNullOrWhiteSpace(node.Style.OutlineColor);
-
-            if (node.Loose && !forExport && !customOutline)
-                return Brushes.Orchid;
 
             if (landmark)
                 return customOutline
@@ -823,7 +824,9 @@ namespace TheCommonersMap
 
         private double GetNodeOutlineThickness(MapNode node, bool forExport = false)
         {
-            return node.Loose && !forExport ? 2 : 1;
+            if (!forExport && selectedNodes.Contains(node))
+                return 3;
+            return 1;
         }
 
         private ContextMenu BuildLandmarkContextMenu(MapNode node)
@@ -1463,6 +1466,30 @@ namespace TheCommonersMap
             deleteLevel.Click += delegate { DeleteNearestLevel(position.Y); };
             menu.Items.Add(deleteLevel);
 
+            menu.Items.Add(new Separator());
+
+            MenuItem selectAllItem = new MenuItem { Header = "Select All Nodes" };
+            selectAllItem.Click += delegate { SelectAllNodes(); };
+            menu.Items.Add(selectAllItem);
+
+            menu.Items.Add(new Separator());
+
+            MenuItem integrateAll = new MenuItem { Header = "Integrate All..." };
+            integrateAll.Click += delegate { IntegrateCommand(null); };
+            menu.Items.Add(integrateAll);
+
+            MenuItem integrateRow = new MenuItem { Header = "Integrate Nearest Row..." };
+            integrateRow.Click += delegate { IntegrateCommand(NearestLevel(position.Y)); };
+            menu.Items.Add(integrateRow);
+
+            MenuItem untangleAll = new MenuItem { Header = "Untangle and Reorganize..." };
+            untangleAll.Click += delegate { UntangleCommand(null); };
+            menu.Items.Add(untangleAll);
+
+            MenuItem untangleRow = new MenuItem { Header = "Untangle Nearest Row..." };
+            untangleRow.Click += delegate { UntangleCommand(NearestLevel(position.Y)); };
+            menu.Items.Add(untangleRow);
+
             menu.IsOpen = true;
             e.Handled = true;
         }
@@ -1498,6 +1525,7 @@ namespace TheCommonersMap
                 btn.Click += NodeButton_Click;
                 btn.ContextMenu = BuildNodeContextMenu(node);
                 node.ButtonControl = btn;
+                AttachDragHandlers(btn, node);
             }
 
             if (node.Type == NodeType.RandomEvent)
@@ -1681,6 +1709,926 @@ namespace TheCommonersMap
             btn.Padding = new Thickness(0);
             btn.Content = host;
             btn.ToolTip = tip;
+        }
+
+        // =====================================================================
+        // Editing: selection, dragging, undo / redo, integrate and untangle tools
+        // =====================================================================
+
+        private const double DragThreshold = 4;
+
+        private MapNode dragNode;
+        private bool dragging;
+        private Point dragStartMouse;
+        private Dictionary<MapNode, Point> dragStarts = new Dictionary<MapNode, Point>();
+        private LevelAxis dragAxis;
+
+        private bool editingHooked;
+        private System.Windows.Threading.DispatcherTimer changeTimer;
+
+        private HashSet<MapNode> selectedNodes = new HashSet<MapNode>();
+        private bool marqueeActive;
+        private bool marqueeAdditive;
+        private Point marqueeStart;
+        private System.Windows.Shapes.Rectangle marqueeRect;
+        private Point? clearCandidate;
+
+        // The window-level hooks are attached the first time a node button is built,
+        // so none of this needs changes in the constructor.
+        private void EnsureEditingHooks()
+        {
+            if (editingHooked)
+                return;
+            editingHooked = true;
+
+            changeTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            changeTimer.Tick += (s, e) => CheckForChanges();
+            changeTimer.Start();
+
+            PreviewKeyDown += HandleEditingKeys;
+            PreviewMouseLeftButtonDown += Selection_PreviewMouseDown;
+            PreviewMouseMove += Selection_PreviewMouseMove;
+            PreviewMouseLeftButtonUp += Selection_PreviewMouseUp;
+        }
+
+        private List<MapNode> SelectedList()
+        {
+            return selectedNodes.Where(n => currentNodes.Contains(n)).ToList();
+        }
+
+        private void SelectAllNodes()
+        {
+            selectedNodes = new HashSet<MapNode>(currentNodes);
+            ResetNodeBorders();
+        }
+
+        private void ClearSelection()
+        {
+            if (selectedNodes.Count == 0)
+                return;
+            selectedNodes.Clear();
+            ResetNodeBorders();
+        }
+
+        private void HandleEditingKeys(object sender, KeyEventArgs e)
+        {
+            if (Keyboard.FocusedElement is TextBox)
+                return;   // text boxes keep their own undo
+
+            bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+            bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+
+            if (ctrl && e.Key == Key.Z && !shift)
+            {
+                Undo();
+                e.Handled = true;
+            }
+            else if (ctrl && (e.Key == Key.Y || (e.Key == Key.Z && shift)))
+            {
+                Redo();
+                e.Handled = true;
+            }
+            else if (ctrl && e.Key == Key.A)
+            {
+                SelectAllNodes();
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Delete && SelectedList().Count > 0)
+            {
+                DeleteNodes(SelectedList());
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape && selectedNodes.Count > 0)
+            {
+                ClearSelection();
+                e.Handled = true;
+            }
+        }
+
+        // ---------------- drag (one node or the whole selection) ----------------
+
+        private void AttachDragHandlers(Button btn, MapNode node)
+        {
+            EnsureEditingHooks();
+            ContextMenu singleMenu = btn.ContextMenu;
+
+            btn.PreviewMouseRightButtonDown += (s, e) =>
+            {
+                List<MapNode> selection = SelectedList();
+                btn.ContextMenu = selection.Count > 1 && selection.Contains(node)
+                    ? BuildSelectionContextMenu()
+                    : singleMenu;
+            };
+
+            btn.PreviewMouseLeftButtonDown += (s, e) =>
+            {
+                // While picking a connection target, clicks must stay clicks.
+                if (pendingAddConnectionNode != null || pendingRemoveConnectionNode != null)
+                    return;
+
+                if (!selectedNodes.Contains(node) && selectedNodes.Count > 0)
+                {
+                    selectedNodes.Clear();
+                    ResetNodeBorders();
+                }
+
+                List<MapNode> group = selectedNodes.Contains(node)
+                    ? SelectedList()
+                    : new List<MapNode> { node };
+
+                dragNode = node;
+                dragging = false;
+                dragStartMouse = e.GetPosition(MapCanvas);
+                dragStarts = group.ToDictionary(n => n, n => n.Position);
+                dragAxis = GetLevelAxis();   // levels as they were before this drag
+            };
+
+            btn.PreviewMouseMove += (s, e) =>
+            {
+                if (dragNode != node)
+                    return;
+
+                if (e.LeftButton != MouseButtonState.Pressed)
+                {
+                    FinishDrag(btn, null);
+                    return;
+                }
+
+                Vector delta = e.GetPosition(MapCanvas) - dragStartMouse;
+
+                if (!dragging)
+                {
+                    if (Math.Abs(delta.X) < DragThreshold && Math.Abs(delta.Y) < DragThreshold)
+                        return;
+                    dragging = true;
+                    btn.Cursor = Cursors.SizeAll;
+                }
+
+                // keep every dragged node inside the canvas
+                double minDx = double.NegativeInfinity, maxDx = double.PositiveInfinity;
+                double minDy = double.NegativeInfinity, maxDy = double.PositiveInfinity;
+                foreach (KeyValuePair<MapNode, Point> start in dragStarts)
+                {
+                    minDx = Math.Max(minDx, 60 - start.Value.X);
+                    maxDx = Math.Min(maxDx, MapCanvas.Width - 30 - start.Value.X);
+                    minDy = Math.Max(minDy, 60 - start.Value.Y);
+                    maxDy = Math.Min(maxDy, MapCanvas.Height - 30 - start.Value.Y);
+                }
+                double dx = Math.Max(minDx, Math.Min(maxDx, delta.X));
+                double dy = Math.Max(minDy, Math.Min(maxDy, delta.Y));
+
+                foreach (KeyValuePair<MapNode, Point> start in dragStarts)
+                {
+                    MapNode n = start.Key;
+                    n.Position = new Point(start.Value.X + dx, start.Value.Y + dy);
+                    if (n.ButtonControl != null)
+                    {
+                        Canvas.SetLeft(n.ButtonControl, n.Position.X - n.ButtonControl.Width / 2);
+                        Canvas.SetTop(n.ButtonControl, n.Position.Y - n.ButtonControl.Height / 2);
+                    }
+                }
+
+                RedrawConnectionsOnly();
+                e.Handled = true;
+            };
+
+            btn.PreviewMouseLeftButtonUp += (s, e) =>
+            {
+                if (dragNode == node)
+                    FinishDrag(btn, e);
+            };
+        }
+
+        // Only the lines are rebuilt while dragging; the node buttons stay put.
+        private void RedrawConnectionsOnly()
+        {
+            foreach (System.Windows.Shapes.Line line in MapCanvas.Children.OfType<System.Windows.Shapes.Line>().ToList())
+                MapCanvas.Children.Remove(line);
+
+            Canvas temp = new Canvas();
+            foreach (MapNode n in currentNodes)
+                foreach (MapNode child in n.Children)
+                    DrawConnection(n, child, temp);
+
+            int index = 0;
+            foreach (UIElement element in temp.Children.Cast<UIElement>().ToList())
+            {
+                temp.Children.Remove(element);
+                MapCanvas.Children.Insert(index++, element);   // lines stay behind the nodes
+            }
+        }
+
+        // A node left well off its level becomes loose; a small nudge snaps back to the level's line.
+        private void SnapToLevelOrLoosen(MapNode node, LevelAxis axis)
+        {
+            if (node.Loose || axis == null)
+                return;
+
+            double levelY = axis.ToY(node.Level);
+            if (Math.Abs(node.Position.Y - levelY) > axis.Spacing * 0.3)
+                node.Loose = true;
+            else
+                node.Position = new Point(node.Position.X, levelY);
+        }
+
+        private void FinishDrag(Button btn, MouseButtonEventArgs e)
+        {
+            bool wasDragging = dragging;
+            LevelAxis axis = dragAxis;
+            List<MapNode> moved = dragStarts.Keys.ToList();
+
+            dragNode = null;
+            dragging = false;
+            dragAxis = null;
+            dragStarts = new Dictionary<MapNode, Point>();
+            btn.Cursor = Cursors.Hand;
+
+            if (!wasDragging)
+                return;   // an ordinary click: the button's own Click handler runs
+
+            if (e != null)
+                e.Handled = true;   // don't also fire Click
+            btn.ReleaseMouseCapture();
+
+            foreach (MapNode n in moved)
+                SnapToLevelOrLoosen(n, axis);
+
+            Dispatcher.BeginInvoke(new Action(RelayoutCurrentMap));
+        }
+
+        // ---------------- selection (Shift+drag box, Shift/Ctrl+click) ----------------
+
+        private static Button FindNodeButton(DependencyObject source)
+        {
+            while (source != null)
+            {
+                Button b = source as Button;
+                if (b != null && b.Tag is MapNode)
+                    return b;
+                source = VisualTreeHelper.GetParent(source);
+            }
+            return null;
+        }
+
+        private bool IsInsideMapView(DependencyObject source)
+        {
+            while (source != null)
+            {
+                if (source is System.Windows.Controls.Primitives.ScrollBar)
+                    return false;
+                if (source == MainScroll)
+                    return true;
+                source = VisualTreeHelper.GetParent(source);
+            }
+            return false;
+        }
+
+        private void Selection_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            DependencyObject source = e.OriginalSource as DependencyObject;
+            if (!IsInsideMapView(source))
+                return;
+
+            bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+            bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+            Button nodeButton = FindNodeButton(source);
+
+            if (nodeButton != null)
+            {
+                if (shift || ctrl)
+                {
+                    MapNode node = (MapNode)nodeButton.Tag;
+                    if (!selectedNodes.Remove(node))
+                        selectedNodes.Add(node);
+                    ResetNodeBorders();
+                    e.Handled = true;   // a selection click, not a node click
+                }
+                return;
+            }
+
+            if (shift)
+            {
+                marqueeActive = true;
+                marqueeAdditive = ctrl;
+                marqueeStart = e.GetPosition(MapCanvas);
+                marqueeRect = new System.Windows.Shapes.Rectangle
+                {
+                    Stroke = Brushes.DeepSkyBlue,
+                    StrokeThickness = 1,
+                    StrokeDashArray = new DoubleCollection { 4, 3 },
+                    Fill = new SolidColorBrush(Color.FromArgb(40, 30, 144, 255)),
+                    IsHitTestVisible = false,
+                    Width = 0,
+                    Height = 0
+                };
+                Canvas.SetLeft(marqueeRect, marqueeStart.X);
+                Canvas.SetTop(marqueeRect, marqueeStart.Y);
+                MapCanvas.Children.Add(marqueeRect);
+                MapCanvas.CaptureMouse();
+                e.Handled = true;
+                return;
+            }
+
+            clearCandidate = e.GetPosition(this);   // a click on empty space (not a pan) clears the selection
+        }
+
+        private void Selection_PreviewMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!marqueeActive)
+                return;
+
+            Point now = e.GetPosition(MapCanvas);
+            Rect rect = new Rect(marqueeStart, now);
+            Canvas.SetLeft(marqueeRect, rect.X);
+            Canvas.SetTop(marqueeRect, rect.Y);
+            marqueeRect.Width = rect.Width;
+            marqueeRect.Height = rect.Height;
+            e.Handled = true;
+        }
+
+        private void Selection_PreviewMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (marqueeActive)
+            {
+                Rect rect = new Rect(marqueeStart, e.GetPosition(MapCanvas));
+                marqueeActive = false;
+                MapCanvas.ReleaseMouseCapture();
+                MapCanvas.Children.Remove(marqueeRect);
+                marqueeRect = null;
+
+                if (!marqueeAdditive)
+                    selectedNodes.Clear();
+
+                foreach (MapNode n in currentNodes)
+                {
+                    Size size = GetNodeSize(n);
+                    Rect box = new Rect(n.Position.X - size.Width / 2, n.Position.Y - size.Height / 2, size.Width, size.Height);
+                    if (rect.IntersectsWith(box))
+                        selectedNodes.Add(n);
+                }
+
+                ResetNodeBorders();
+                e.Handled = true;
+                return;
+            }
+
+            if (clearCandidate.HasValue)
+            {
+                Vector moved = e.GetPosition(this) - clearCandidate.Value;
+                clearCandidate = null;
+                if (Math.Abs(moved.X) < DragThreshold && Math.Abs(moved.Y) < DragThreshold)
+                    ClearSelection();
+            }
+        }
+
+        private void SetSelectionType(List<MapNode> nodes, NodeType type, string customTypeId)
+        {
+            foreach (MapNode n in nodes)
+            {
+                if (IsLandmark(n))
+                    continue;
+
+                n.Type = type;
+                n.CustomTypeId = customTypeId;
+                n.RandomEventResolved = false;
+                n.RandomEventRevealed = false;
+                n.RandomEventResolvedType = NodeType.RandomEvent;
+                n.RandomEventResolvedCustomTypeId = null;
+                n.RandomEventScenario = null;
+            }
+            RefreshMap();
+        }
+
+        private void DeleteNodes(List<MapNode> nodes)
+        {
+            int starts = currentNodes.Count(n => n.Type == NodeType.Start);
+
+            foreach (MapNode n in nodes.ToList())
+            {
+                if (n.Type == NodeType.Start)
+                {
+                    if (starts <= 1)
+                        continue;   // the last Start stays
+                    starts--;
+                }
+
+                foreach (MapNode other in currentNodes)
+                {
+                    other.Children.Remove(n);
+                    if (other.Parent == n)
+                        other.Parent = null;
+                }
+                currentNodes.Remove(n);
+                selectedNodes.Remove(n);
+            }
+
+            RefreshMap();
+        }
+
+        private void SettleAfterMove(List<MapNode> nodes)
+        {
+            LevelAxis axis = GetLevelAxis();
+            foreach (MapNode n in nodes)
+                SnapToLevelOrLoosen(n, axis);
+            RelayoutCurrentMap();
+        }
+
+        private ContextMenu BuildSelectionContextMenu()
+        {
+            List<MapNode> sel = SelectedList();
+            ContextMenu menu = new ContextMenu();
+
+            menu.Items.Add(new MenuItem { Header = sel.Count + " nodes selected", IsEnabled = false });
+            menu.Items.Add(new Separator());
+
+            MenuItem change = new MenuItem { Header = "Change Type" };
+            foreach (CustomNodeTypeDefinition customType in customNodeTypes)
+            {
+                CustomNodeTypeDefinition type = customType;
+                MenuItem item = new MenuItem { Header = type.Name };
+                item.Click += delegate { SetSelectionType(sel, NodeType.Battle, type.Id); };
+                change.Items.Add(item);
+            }
+            MenuItem randomEvent = new MenuItem { Header = "Random Event" };
+            randomEvent.Click += delegate { SetSelectionType(sel, NodeType.RandomEvent, null); };
+            change.Items.Add(randomEvent);
+            menu.Items.Add(change);
+
+            MenuItem lineUp = new MenuItem { Header = "Line Up Horizontally" };
+            lineUp.Click += delegate
+            {
+                double y = sel.Average(n => n.Position.Y);
+                foreach (MapNode n in sel)
+                    n.Position = new Point(n.Position.X, y);
+                SettleAfterMove(sel);
+            };
+            menu.Items.Add(lineUp);
+
+            MenuItem distribute = new MenuItem { Header = "Space Out Evenly" };
+            distribute.Click += delegate
+            {
+                List<MapNode> ordered = sel.OrderBy(n => n.Position.X).ToList();
+                if (ordered.Count < 3)
+                    return;
+                double left = ordered[0].Position.X;
+                double step = (ordered[ordered.Count - 1].Position.X - left) / (ordered.Count - 1);
+                for (int i = 0; i < ordered.Count; i++)
+                    ordered[i].Position = new Point(left + i * step, ordered[i].Position.Y);
+                SettleAfterMove(sel);
+            };
+            menu.Items.Add(distribute);
+
+            menu.Items.Add(new Separator());
+
+            MenuItem makeLoose = new MenuItem { Header = "Make Loose" };
+            makeLoose.Click += delegate
+            {
+                foreach (MapNode n in sel)
+                    n.Loose = true;
+                RefreshMap();
+            };
+            menu.Items.Add(makeLoose);
+
+            MenuItem integrate = new MenuItem { Header = "Integrate Selected" };
+            integrate.Click += delegate
+            {
+                foreach (MapNode n in sel.Where(x => x.Loose).ToList())
+                    IntegrateNode(n);
+            };
+            menu.Items.Add(integrate);
+
+            menu.Items.Add(new Separator());
+
+            MenuItem delete = new MenuItem { Header = "Delete Selected" };
+            delete.Click += delegate { DeleteNodes(sel); };
+            menu.Items.Add(delete);
+
+            MenuItem clear = new MenuItem { Header = "Clear Selection" };
+            clear.Click += delegate { ClearSelection(); };
+            menu.Items.Add(clear);
+
+            return menu;
+        }
+
+        // ---------------- undo / redo ----------------
+        // The map is compared with its last settled state a few times a second. When it differs,
+        // the old state becomes an undo step, so every kind of edit is covered without hooks.
+
+        private class NodeState
+        {
+            public NodeType Type;
+            public string CustomTypeId, Name, Note;
+            public Point Position;
+            public int Level;
+            public bool Loose, Generated;
+            public LandmarkStyle Style;
+            public List<int> Children;
+            public bool EventResolved, EventRevealed;
+            public NodeType EventType;
+            public string EventCustomTypeId, EventScenario;
+        }
+
+        private class GraphSnapshot
+        {
+            public List<NodeState> Nodes = new List<NodeState>();
+            public string Key;
+        }
+
+        private GraphSnapshot lastSnapshot;
+        private readonly List<GraphSnapshot> undoList = new List<GraphSnapshot>();
+        private readonly List<GraphSnapshot> redoList = new List<GraphSnapshot>();
+        private const int MaxUndoSteps = 100;
+
+        private GraphSnapshot CaptureSnapshot()
+        {
+            GraphSnapshot snap = new GraphSnapshot();
+            System.Text.StringBuilder key = new System.Text.StringBuilder();
+            Dictionary<MapNode, int> index = new Dictionary<MapNode, int>();
+            for (int i = 0; i < currentNodes.Count; i++)
+                index[currentNodes[i]] = i;
+
+            foreach (MapNode n in currentNodes)
+            {
+                NodeState s = new NodeState
+                {
+                    Type = n.Type,
+                    CustomTypeId = n.CustomTypeId,
+                    Name = n.Name,
+                    Note = n.Note,
+                    Position = n.Position,
+                    Level = n.Level,
+                    Loose = n.Loose,
+                    Generated = n.Generated,
+                    Style = n.Style == null ? null : n.Style.Clone(),
+                    Children = n.Children.Where(c => index.ContainsKey(c)).Select(c => index[c]).ToList(),
+                    EventResolved = n.RandomEventResolved,
+                    EventRevealed = n.RandomEventRevealed,
+                    EventType = n.RandomEventResolvedType,
+                    EventCustomTypeId = n.RandomEventResolvedCustomTypeId,
+                    EventScenario = n.RandomEventScenario
+                };
+                snap.Nodes.Add(s);
+
+                key.Append((int)s.Type).Append('|').Append(s.CustomTypeId).Append('|').Append(s.Name).Append('|').Append(s.Note).Append('|')
+                   .Append(s.Position.X.ToString("0.#", CultureInfo.InvariantCulture)).Append(',')
+                   .Append(s.Position.Y.ToString("0.#", CultureInfo.InvariantCulture)).Append('|')
+                   .Append(s.Level).Append(s.Loose ? 'L' : 'p').Append(s.Generated ? 'G' : 'n').Append('|')
+                   .Append(string.Join(",", s.Children)).Append('|')
+                   .Append(s.EventResolved ? 1 : 0).Append(s.EventRevealed ? 1 : 0).Append((int)s.EventType).Append(s.EventCustomTypeId).Append(s.EventScenario);
+
+                if (s.Style != null)
+                    key.Append('|').Append(s.Style.Name).Append(',').Append(s.Style.TextColor).Append(',').Append(s.Style.OutlineColor)
+                       .Append(',').Append(s.Style.Width).Append(',').Append(s.Style.Height).Append(',').Append(s.Style.ImageId).Append(',').Append(s.Style.ImageMode);
+
+                key.Append('\n');
+            }
+
+            snap.Key = key.ToString();
+            return snap;
+        }
+
+        private void RestoreSnapshot(GraphSnapshot snap)
+        {
+            pendingAddConnectionNode = null;
+            pendingRemoveConnectionNode = null;
+            selectedNodes.Clear();
+
+            List<MapNode> nodes = snap.Nodes.Select(s => new MapNode
+            {
+                Type = s.Type,
+                CustomTypeId = s.CustomTypeId,
+                Name = s.Name,
+                Note = s.Note,
+                Position = s.Position,
+                Level = s.Level,
+                Loose = s.Loose,
+                Generated = s.Generated,
+                Style = s.Style == null ? null : s.Style.Clone(),
+                Children = new List<MapNode>(),
+                RandomEventResolved = s.EventResolved,
+                RandomEventRevealed = s.EventRevealed,
+                RandomEventResolvedType = s.EventType,
+                RandomEventResolvedCustomTypeId = s.EventCustomTypeId,
+                RandomEventScenario = s.EventScenario
+            }).ToList();
+
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                foreach (int childIndex in snap.Nodes[i].Children)
+                {
+                    MapNode child = nodes[childIndex];
+                    nodes[i].Children.Add(child);
+                    if (child.Parent == null)
+                        child.Parent = nodes[i];
+                }
+            }
+
+            currentNodes = nodes;
+            RelayoutCurrentMap();
+            SyncDepthSlider();
+            UpdateWindowTitle();
+        }
+
+        private void CheckForChanges()
+        {
+            if (dragging || marqueeActive || currentNodes == null)
+                return;
+
+            GraphSnapshot now = CaptureSnapshot();
+
+            if (lastSnapshot == null)
+            {
+                lastSnapshot = now;
+                return;
+            }
+
+            if (now.Key == lastSnapshot.Key)
+                return;
+
+            if (lastSnapshot.Nodes.Count > 0)
+            {
+                undoList.Add(lastSnapshot);
+                if (undoList.Count > MaxUndoSteps)
+                    undoList.RemoveAt(0);
+                redoList.Clear();
+            }
+
+            lastSnapshot = now;
+        }
+
+        private void Undo()
+        {
+            if (dragging)
+                return;
+
+            CheckForChanges();   // record anything that happened since the last tick
+            if (undoList.Count == 0)
+                return;
+
+            GraphSnapshot target = undoList[undoList.Count - 1];
+            undoList.RemoveAt(undoList.Count - 1);
+            redoList.Add(CaptureSnapshot());
+
+            RestoreSnapshot(target);
+            lastSnapshot = CaptureSnapshot();
+        }
+
+        private void Redo()
+        {
+            if (dragging)
+                return;
+
+            CheckForChanges();
+            if (redoList.Count == 0)
+                return;
+
+            GraphSnapshot target = redoList[redoList.Count - 1];
+            redoList.RemoveAt(redoList.Count - 1);
+            undoList.Add(CaptureSnapshot());
+
+            RestoreSnapshot(target);
+            lastSnapshot = CaptureSnapshot();
+        }
+
+        // ---------------- integrate all / untangle ----------------
+
+        private bool Confirm(string text, string title)
+        {
+            return MessageBox.Show(this, text, title, MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
+        }
+
+        private int? NearestLevel(double y)
+        {
+            LevelAxis axis = GetLevelAxis();
+            if (axis == null)
+                return null;
+            int level = (int)Math.Round(axis.ToLevel(y));
+            return Math.Max(0, Math.Min(GetMaxPlacedLevel(), level));
+        }
+
+        private Dictionary<int, List<MapNode>> BuildRows()
+        {
+            return currentNodes
+                .Where(n => !n.Loose)
+                .GroupBy(n => n.Level)
+                .ToDictionary(g => g.Key, g => g.OrderBy(n => n.Position.X).ToList());
+        }
+
+        private double GetPlacedCenterX()
+        {
+            List<MapNode> placed = currentNodes.Where(n => !n.Loose).ToList();
+            return placed.Count == 0 ? 0 : (placed.Min(n => n.Position.X) + placed.Max(n => n.Position.X)) / 2;
+        }
+
+        // Spaces each row out the way a freshly generated map does, in the order the row is given.
+        private void LayoutRows(Dictionary<int, List<MapNode>> rows, LevelAxis axis, double centerX, IEnumerable<int> levels)
+        {
+            if (rows.Count == 0)
+                return;
+
+            int widest = rows.Values.Max(r => r.Count);
+            double maxWidth = rows.Values.SelectMany(r => r).Max(n => GetNodeSize(n).Width);
+            double slot = Math.Max(advancedSettings.HorizontalSpacing, maxWidth + 20);
+            double width = Math.Max(800, widest * slot + 200);
+
+            foreach (int level in levels)
+            {
+                List<MapNode> row;
+                if (!rows.TryGetValue(level, out row))
+                    continue;
+
+                double y = axis.ToY(level);
+                for (int i = 0; i < row.Count; i++)
+                    row[i].Position = new Point(centerX - width / 2 + width / (row.Count + 1) * (i + 1), y);
+            }
+        }
+
+        private void IntegrateCommand(int? onlyLevel)
+        {
+            if (GetLevelAxis() == null)
+                return;
+            if (onlyLevel == null && currentNodes.Count == 0)
+                return;
+
+            string text = onlyLevel.HasValue
+                ? "Snap the loose nodes near level " + onlyLevel.Value + " into that row and space the row out evenly?\n\nCtrl+Z undoes this."
+                : "Snap every loose node into its nearest level and space all rows out evenly, like a freshly generated map?\n\nCtrl+Z undoes this.";
+
+            if (!Confirm(text, onlyLevel.HasValue ? "Integrate Row" : "Integrate All"))
+                return;
+
+            IntegrateLoose(onlyLevel);
+        }
+
+        private void IntegrateLoose(int? onlyLevel)
+        {
+            LevelAxis axis = GetLevelAxis();
+            if (axis == null)
+                return;
+
+            double centerX = GetPlacedCenterX();
+            int maxLevel = GetMaxPlacedLevel();
+
+            foreach (MapNode n in currentNodes.Where(x => x.Loose).OrderBy(x => x.Position.Y).ThenBy(x => x.Position.X).ToList())
+            {
+                int level = Math.Max(0, Math.Min(maxLevel, (int)Math.Round(axis.ToLevel(n.Position.Y))));
+                if (onlyLevel.HasValue && level != onlyLevel.Value)
+                    continue;
+
+                n.Loose = false;
+                n.Level = level;
+            }
+
+            Dictionary<int, List<MapNode>> rows = BuildRows();
+            LayoutRows(rows, axis, centerX, onlyLevel.HasValue ? new[] { onlyLevel.Value } : rows.Keys.ToArray());
+            RelayoutCurrentMap();
+        }
+
+        private int CountCrossings(Dictionary<int, List<MapNode>> rows, int? onlyLevel)
+        {
+            Dictionary<MapNode, int> index = new Dictionary<MapNode, int>();
+            foreach (List<MapNode> row in rows.Values)
+                for (int i = 0; i < row.Count; i++)
+                    index[row[i]] = i;
+
+            int total = 0;
+            foreach (int level in rows.Keys)
+            {
+                if (onlyLevel.HasValue && level != onlyLevel.Value && level + 1 != onlyLevel.Value)
+                    continue;
+
+                List<KeyValuePair<int, int>> edges = new List<KeyValuePair<int, int>>();
+                foreach (MapNode u in rows[level])
+                    foreach (MapNode v in u.Children)
+                        if (!v.Loose && v.Level == level + 1 && index.ContainsKey(v))
+                            edges.Add(new KeyValuePair<int, int>(index[u], index[v]));
+
+                for (int i = 0; i < edges.Count; i++)
+                    for (int j = i + 1; j < edges.Count; j++)
+                        if ((long)(edges[i].Key - edges[j].Key) * (edges[i].Value - edges[j].Value) < 0)
+                            total++;
+            }
+            return total;
+        }
+
+        // Barycenter step: order a row by where its neighbours in the other rows sit.
+        private void ReorderRow(Dictionary<int, List<MapNode>> rows, int level, bool useParents, bool useChildren,
+                                Dictionary<MapNode, List<MapNode>> parentsOf)
+        {
+            List<MapNode> row = rows[level];
+            if (row.Count < 2)
+                return;
+
+            Dictionary<MapNode, double> rank = new Dictionary<MapNode, double>();
+            foreach (List<MapNode> r in rows.Values)
+                for (int i = 0; i < r.Count; i++)
+                    rank[r[i]] = (i + 0.5) / r.Count;
+
+            Dictionary<MapNode, double> keys = new Dictionary<MapNode, double>();
+            foreach (MapNode n in row)
+            {
+                List<double> values = new List<double>();
+                if (useParents && parentsOf.ContainsKey(n))
+                    foreach (MapNode p in parentsOf[n])
+                        if (p.Level < level && rank.ContainsKey(p))
+                            values.Add(rank[p]);
+                if (useChildren)
+                    foreach (MapNode c in n.Children)
+                        if (c.Level > level && rank.ContainsKey(c))
+                            values.Add(rank[c]);
+
+                keys[n] = values.Count > 0 ? values.Average() : rank[n];
+            }
+
+            rows[level] = row.OrderBy(n => keys[n]).ToList();
+        }
+
+        private static Dictionary<int, List<MapNode>> CopyRows(Dictionary<int, List<MapNode>> rows)
+        {
+            return rows.ToDictionary(kv => kv.Key, kv => kv.Value.ToList());
+        }
+
+        private void UntangleCommand(int? onlyLevel)
+        {
+            if (GetLevelAxis() == null)
+                return;
+
+            string text = onlyLevel.HasValue
+                ? "Reorder the nodes in the row near level " + onlyLevel.Value + " so fewer lines cross, and space the row out evenly? Connections stay exactly the same.\n\nCtrl+Z undoes this."
+                : "Reorder the nodes in every row so fewer lines cross, and space the rows out evenly? Connections and levels stay exactly the same. Loose nodes are left alone.\n\nCtrl+Z undoes this.";
+
+            if (!Confirm(text, onlyLevel.HasValue ? "Untangle Row" : "Untangle and Reorganize"))
+                return;
+
+            UntangleMap(onlyLevel);
+        }
+
+        private void UntangleMap(int? onlyLevel)
+        {
+            LevelAxis axis = GetLevelAxis();
+            if (axis == null)
+                return;
+
+            Dictionary<int, List<MapNode>> rows = BuildRows();
+            if (onlyLevel.HasValue && !rows.ContainsKey(onlyLevel.Value))
+                return;
+
+            double centerX = GetPlacedCenterX();
+
+            Dictionary<MapNode, List<MapNode>> parentsOf = new Dictionary<MapNode, List<MapNode>>();
+            foreach (MapNode p in currentNodes.Where(n => !n.Loose))
+                foreach (MapNode c in p.Children)
+                {
+                    List<MapNode> list;
+                    if (!parentsOf.TryGetValue(c, out list))
+                        parentsOf[c] = list = new List<MapNode>();
+                    list.Add(p);
+                }
+
+            int before = CountCrossings(rows, onlyLevel);
+            int bestCount = before;
+            Dictionary<int, List<MapNode>> best = CopyRows(rows);
+            List<int> levels = rows.Keys.OrderBy(x => x).ToList();
+
+            if (onlyLevel.HasValue)
+            {
+                for (int pass = 0; pass < 3; pass++)
+                {
+                    ReorderRow(rows, onlyLevel.Value, true, true, parentsOf);
+                    int count = CountCrossings(rows, onlyLevel);
+                    if (count < bestCount)
+                    {
+                        bestCount = count;
+                        best = CopyRows(rows);
+                    }
+                }
+            }
+            else
+            {
+                for (int pass = 0; pass < 8; pass++)
+                {
+                    foreach (int level in levels)
+                        ReorderRow(rows, level, true, false, parentsOf);
+                    foreach (int level in Enumerable.Reverse(levels))
+                        ReorderRow(rows, level, false, true, parentsOf);
+
+                    int count = CountCrossings(rows, null);
+                    if (count < bestCount)
+                    {
+                        bestCount = count;
+                        best = CopyRows(rows);
+                    }
+                }
+            }
+
+            LayoutRows(best, axis, centerX, onlyLevel.HasValue ? new[] { onlyLevel.Value } : levels.ToArray());
+            RelayoutCurrentMap();
+
+            MessageBox.Show(this,
+                bestCount < before
+                    ? "Line crossings reduced from " + before + " to " + bestCount + "."
+                    : (before == 0 ? "There were no crossing lines to fix; the layout was just tidied." : "No better ordering was found (" + before + " crossings); the layout was just tidied."),
+                "Untangle", MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
         // =====================================================================
