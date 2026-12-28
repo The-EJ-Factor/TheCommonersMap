@@ -3081,6 +3081,10 @@ namespace TheCommonersMap
             saveData.RowRules = rowRules;
             saveData.RandomEventLook = randomEventLook;
 
+            saveData.TagRules = tagRules;
+            saveData.AdvancedRules = advancedRules;
+            saveData.RandomEventRules = randomEventRules;
+
             saveData.RandomEventSpecialWeight = randomEventSpecialWeight;
             saveData.RandomEventNodeWeight = randomEventNodeWeight;
 
@@ -3088,8 +3092,6 @@ namespace TheCommonersMap
             saveData.RandomEventMiniBossWeight = randomEventMiniBossWeight;
             saveData.RandomEventChestWeight = randomEventChestWeight;
             saveData.RandomEventShopWeight = randomEventShopWeight;
-            saveData.RandomEventAnvilWeight = randomEventAnvilWeight;
-            saveData.RandomEventScientistWeight = randomEventScientistWeight;
             saveData.RandomEventCampfireWeight = randomEventCampfireWeight;
 
             saveData.RandomEvents = new List<RandomEventSaveData>();
@@ -3303,6 +3305,10 @@ namespace TheCommonersMap
             endTemplate = saveData.EndTemplate;
             rowRules = saveData.RowRules ?? new List<RowRule>();
             randomEventLook = saveData.RandomEventLook;
+            tagRules = saveData.TagRules ?? new List<TagRule>();
+            advancedRules = saveData.AdvancedRules ?? new List<AdvancedRule>();
+            randomEventRules = saveData.RandomEventRules
+                ?? new CustomNodeTypeDefinition { Id = RandomEventId, Name = "Random Event", Color = "White" };
             loadingVersion = saveData.Version;
 
             advancedSettings = saveData.AdvancedSettings ?? new AdvancedSettings();
@@ -3578,6 +3584,10 @@ namespace TheCommonersMap
         public LandmarkStyle EndTemplate { get; set; }
         public List<RowRule> RowRules { get; set; }
         public LandmarkStyle RandomEventLook { get; set; }
+
+        public List<TagRule> TagRules { get; set; }
+        public List<AdvancedRule> AdvancedRules { get; set; }
+        public MainWindow.CustomNodeTypeDefinition RandomEventRules { get; set; }
 
         // Keep this LAST: it is serialized in declaration order, so the (large) base64
         // image data ends up at the bottom of the .cmap file.
