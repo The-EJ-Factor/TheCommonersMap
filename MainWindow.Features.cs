@@ -31,24 +31,48 @@ namespace TheCommonersMap
         }
     }
 
-    // One entry of a row's allowed-types pool.
+    // One entry of a row's allowed pool: a single type, a tag ("any type tagged X"), or Random Event.
     public class RowPoolEntry
     {
         public string TypeId { get; set; }
+        public string Tag { get; set; }
         public double Weight { get; set; }
     }
 
-    // "On this row, only these types can appear" (Slay the Spire's treasure row, Inscryption-style pools...).
+    // "On the rows this matches, only these types can appear". Rules are checked top to bottom; the first match wins.
     public class RowRule
     {
-        public int Row { get; set; } = 1;                 // 1 = first row after Start
-        public bool FromEnd { get; set; }                 // true: 1 = last row before End
+        public int Row { get; set; } = 1;                 // the row, the rows-from-end, or N for "every Nth row"
+        public bool FromEnd { get; set; }                 // older saves; Mode takes over when present
+        public string Mode { get; set; }                  // Row, FromEnd, Every, Odd, Even, Middle
+        public int StartRow { get; set; } = 1;            // "every Nth row" counts from here
         public bool SameForWholeRow { get; set; }         // one roll for the whole row
         public List<RowPoolEntry> Pool { get; set; } = new List<RowPoolEntry>();
 
+        public string EffectiveMode()
+        {
+            return Mode ?? (FromEnd ? "FromEnd" : "Row");
+        }
+
+        // row: 1 = first row after Start. endRow = index of the End row.
         public bool Matches(int row, int endRow)
         {
-            return FromEnd ? endRow - row == Row : row == Row;
+            switch (EffectiveMode())
+            {
+                case "FromEnd":
+                    return endRow - row == Row;
+                case "Every":
+                    return Row >= 1 && row >= StartRow && (row - StartRow) % Row == 0;
+                case "Odd":
+                    return row % 2 == 1;
+                case "Even":
+                    return row % 2 == 0;
+                case "Middle":
+                    int count = endRow - 1;   // always exactly one row; the higher one when there are two in the middle
+                    return row == count / 2 + 1;
+                default:
+                    return row == Row;
+            }
         }
 
         public RowRule Clone()
@@ -57,9 +81,50 @@ namespace TheCommonersMap
             {
                 Row = Row,
                 FromEnd = FromEnd,
+                Mode = Mode,
+                StartRow = StartRow,
                 SameForWholeRow = SameForWholeRow,
-                Pool = Pool.Select(x => new RowPoolEntry { TypeId = x.TypeId, Weight = x.Weight }).ToList()
+                Pool = Pool.Select(x => new RowPoolEntry { TypeId = x.TypeId, Tag = x.Tag, Weight = x.Weight }).ToList()
             };
+        }
+    }
+
+    // Limits that apply to every type carrying a tag, counted together.
+    public class TagRule
+    {
+        public string Tag { get; set; }
+        public int MinRow { get; set; }
+        public int MaxRow { get; set; }
+        public int KeepClearOfEnd { get; set; }
+        public int MaxPerRow { get; set; }
+        public int MaxPerMap { get; set; }
+        public int MinPerMap { get; set; }
+        public bool NoRepeatLinked { get; set; }
+
+        public bool IsEmpty()
+        {
+            return MinRow == 0 && MaxRow == 0 && KeepClearOfEnd == 0 && MaxPerRow == 0 &&
+                   MaxPerMap == 0 && MinPerMap == 0 && !NoRepeatLinked;
+        }
+    }
+
+    // A precise condition: "<subject> must / must not <relation> <target>".
+    // Kinds are Any, Type or Tag. Order in the list = priority when rules conflict.
+    public class AdvancedRule
+    {
+        public string SubjectKind { get; set; } = "Type";
+        public string SubjectValue { get; set; }
+        public bool MustNot { get; set; }
+        public string Relation { get; set; } = "DirectlyBelow";
+        public string TargetKind { get; set; } = "Type";
+        public string TargetValue { get; set; }
+        public int Count { get; set; } = 1;
+        public int FromRow { get; set; }   // 0 = no limit
+        public int ToRow { get; set; }     // 0 = no limit
+
+        public AdvancedRule Clone()
+        {
+            return (AdvancedRule)MemberwiseClone();
         }
     }
 
@@ -69,6 +134,15 @@ namespace TheCommonersMap
 
         private List<RowRule> rowRules = new List<RowRule>();
         private const string RandomEventId = "random-event";
+
+        // Look of the Random Event node (name, text color, image). It can be edited but never removed.
+        private LandmarkStyle randomEventLook;
+
+        // The Random Event takes part in generation rules like any other type (tags, limits).
+        private CustomNodeTypeDefinition randomEventRules = new CustomNodeTypeDefinition { Id = "random-event", Name = "Random Event", Color = "White" };
+        private List<TagRule> tagRules = new List<TagRule>();
+        private List<AdvancedRule> advancedRules = new List<AdvancedRule>();
+        private string lastRuleReport;
 
         private Dictionary<string, TextBlock> customWeightLabels = new Dictionary<string, TextBlock>();
         private LandmarkStyle startTemplate;   // look of the generated Start, kept across Generate
@@ -689,9 +763,13 @@ namespace TheCommonersMap
             refresh(null);
             eventsTab.Content = eventsGrid;
 
+            Action applyLook;
+            TabItem lookTab = BuildRandomEventLookTab(window, out applyLook);
+
             tabs.Items.Add(generalTab);
             tabs.Items.Add(nodeTab);
             tabs.Items.Add(eventsTab);
+            tabs.Items.Add(lookTab);
             Grid.SetRow(tabs, 0);
             grid.Children.Add(tabs);
 
@@ -733,6 +811,10 @@ namespace TheCommonersMap
 
                 randomEventScenarios.Clear();
                 randomEventScenarios.AddRange(working);
+
+                applyLook();
+                PruneUnusedImages();
+                RefreshMap();
                 window.Close();
             };
 
@@ -828,6 +910,9 @@ namespace TheCommonersMap
 
         private Brush GetNodeBrush(MapNode node)
         {
+            if (IsHiddenRandomEvent(node) && randomEventLook != null && !string.IsNullOrWhiteSpace(randomEventLook.TextColor))
+                return GetBrush(randomEventLook.TextColor);
+
             if (IsLandmark(node) && node.Style != null && !string.IsNullOrWhiteSpace(node.Style.TextColor))
                 return GetBrush(node.Style.TextColor);
 
@@ -1478,7 +1563,7 @@ namespace TheCommonersMap
                 addNodeItem.Items.Add(customItem);
             }
 
-            MenuItem randomEventItem = new MenuItem { Header = "Random Event" };
+            MenuItem randomEventItem = new MenuItem { Header = RandomEventDisplayName() };
             randomEventItem.Click += delegate { AddManualNode(NodeType.RandomEvent, position); };
             addNodeItem.Items.Add(randomEventItem);
 
@@ -1553,6 +1638,9 @@ namespace TheCommonersMap
             btn.BorderThickness = new Thickness(GetNodeOutlineThickness(node, forExport));
             btn.Padding = new Thickness(4, 2, 4, 2);
             btn.Content = NodeLabel(node);
+            if (IsHiddenRandomEvent(node) && string.IsNullOrWhiteSpace(node.Name) &&
+                randomEventLook != null && !string.IsNullOrWhiteSpace(randomEventLook.Name))
+                btn.Content = randomEventLook.Name;
             btn.Foreground = GetNodeBrush(node);
 
             if (!forExport)
@@ -1634,6 +1722,8 @@ namespace TheCommonersMap
                 if (node.Style != null && !string.IsNullOrEmpty(node.Style.ImageId))
                     used.Add(node.Style.ImageId);
 
+            if (randomEventLook != null && !string.IsNullOrEmpty(randomEventLook.ImageId))
+                used.Add(randomEventLook.ImageId);
             if (startTemplate != null && !string.IsNullOrEmpty(startTemplate.ImageId))
                 used.Add(startTemplate.ImageId);
             if (endTemplate != null && !string.IsNullOrEmpty(endTemplate.ImageId))
@@ -1666,6 +1756,17 @@ namespace TheCommonersMap
                 tip = string.IsNullOrWhiteSpace(node.Name)
                     ? (node.Type == NodeType.Start ? "Start" : "End")
                     : node.Name;
+                return true;
+            }
+
+            if (node.Type == NodeType.RandomEvent)
+            {
+                if (!IsHiddenRandomEvent(node) || randomEventLook == null || string.IsNullOrEmpty(randomEventLook.ImageId))
+                    return false;
+
+                imageId = randomEventLook.ImageId;
+                imageMode = randomEventLook.ImageMode;
+                tip = string.IsNullOrWhiteSpace(node.Name) ? RandomEventDisplayName() : node.Name;
                 return true;
             }
 
@@ -2184,7 +2285,7 @@ namespace TheCommonersMap
                 item.Click += delegate { SetSelectionType(sel, NodeType.Battle, type.Id); };
                 change.Items.Add(item);
             }
-            MenuItem randomEvent = new MenuItem { Header = "Random Event" };
+            MenuItem randomEvent = new MenuItem { Header = RandomEventDisplayName() };
             randomEvent.Click += delegate { SetSelectionType(sel, NodeType.RandomEvent, null); };
             change.Items.Add(randomEvent);
             menu.Items.Add(change);
@@ -2675,11 +2776,21 @@ namespace TheCommonersMap
             ShowGenerationRulesDialog();
         }
 
+        private List<CustomNodeTypeDefinition> AllRuleTypes()
+        {
+            List<CustomNodeTypeDefinition> all = new List<CustomNodeTypeDefinition>(customNodeTypes);
+            randomEventRules.Id = RandomEventId;
+            randomEventRules.Name = RandomEventDisplayName();
+            randomEventRules.Weight = WeightRandomEvent == null ? 0 : (int)WeightRandomEvent.Value;
+            all.Add(randomEventRules);
+            return all;
+        }
+
         private bool HasGenerationRules()
         {
-            return rowRules.Count > 0 || customNodeTypes.Any(t =>
-                t.MinRow > 0 || t.MaxRow > 0 || t.KeepClearOfEnd > 0 ||
-                t.MaxPerRow > 0 || t.MaxPerMap > 0 || t.MinPerMap > 0 || t.NoRepeatLinked);
+            return rowRules.Count > 0 || advancedRules.Count > 0 || tagRules.Any(x => !x.IsEmpty()) ||
+                   AllRuleTypes().Any(t => t.MinRow > 0 || t.MaxRow > 0 || t.KeepClearOfEnd > 0 ||
+                                           t.MaxPerRow > 0 || t.MaxPerMap > 0 || t.MinPerMap > 0 || t.NoRepeatLinked);
         }
 
         private void AssignGeneratedType(MapNode node, string id)
@@ -2696,32 +2807,59 @@ namespace TheCommonersMap
             }
         }
 
-        private string GetNodeTypeId(MapNode node)
+        // The id rules use for a node: Start/End/Random Event have fixed ids, everything else its custom type.
+        private static string RuleTypeId(MapNode node)
         {
-            return node.Type == NodeType.RandomEvent ? RandomEventId : node.CustomTypeId;
+            if (node.Type == NodeType.Start) return "start";
+            if (node.Type == NodeType.End) return "end";
+            if (node.Type == NodeType.RandomEvent) return RandomEventId;
+            return node.CustomTypeId;
         }
 
-        private static void Bump(Dictionary<string, int> counts, string id)
+        private static List<string> ParseTags(string text)
         {
-            int n;
-            counts.TryGetValue(id, out n);
-            counts[id] = n + 1;
+            return (text ?? "")
+                .Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(x => x.Trim())
+                .Where(x => x.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
 
-        private static int CountOf(Dictionary<string, int> counts, string id)
+        private static bool HasTag(CustomNodeTypeDefinition type, string tag)
         {
-            int n;
-            counts.TryGetValue(id, out n);
-            return n;
+            return ParseTags(type.Tags).Any(x => string.Equals(x, tag, StringComparison.OrdinalIgnoreCase));
         }
 
-        // row: 1 = first row after Start. endRow = index of the End row.
-        private static bool TypeAllowedOnRow(CustomNodeTypeDefinition t, int row, int endRow)
+        // Inside a tag the types keep their own odds: picked in proportion to their normal weights (0 counts as 1).
+        private List<KeyValuePair<string, double>> TagOdds(string tag)
         {
-            if (t.MinRow > 0 && row < t.MinRow) return false;
-            if (t.MaxRow > 0 && row > t.MaxRow) return false;
-            if (t.KeepClearOfEnd > 0 && endRow - row <= t.KeepClearOfEnd) return false;
-            return true;
+            return AllRuleTypes()
+                .Where(x => HasTag(x, tag))
+                .Select(x => new KeyValuePair<string, double>(x.Id, x.Weight > 0 ? x.Weight : 1))
+                .ToList();
+        }
+
+        private string ResolvePoolKey(string key)
+        {
+            if (key == null || !key.StartsWith("#"))
+                return key;
+
+            List<KeyValuePair<string, double>> options = TagOdds(key.Substring(1));
+            return options.Count == 0 ? null : PickWeighted(options);
+        }
+
+        private string RandomEventDisplayName()
+        {
+            return randomEventLook != null && !string.IsNullOrWhiteSpace(randomEventLook.Name)
+                ? randomEventLook.Name
+                : "Random Event";
+        }
+
+        // An unrevealed Random Event: the only state that uses the custom look.
+        private static bool IsHiddenRandomEvent(MapNode node)
+        {
+            return node.Type == NodeType.RandomEvent && !(node.RandomEventResolved && node.RandomEventRevealed);
         }
 
         private string PickWeighted(List<KeyValuePair<string, double>> options)
@@ -2738,159 +2876,554 @@ namespace TheCommonersMap
             return options[options.Count - 1].Key;
         }
 
+        private void Shuffle<T>(IList<T> list)
+        {
+            for (int i = list.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                T tmp = list[i];
+                list[i] = list[j];
+                list[j] = tmp;
+            }
+        }
+
+        // ---------------- generation engine ----------------
+
+        // One set of limits, from a type or from a tag. MatchesType says which types it covers.
+        private class RuleLimits
+        {
+            public int MinRow, MaxRow, KeepClearOfEnd, MaxPerRow, MaxPerMap, MinPerMap;
+            public bool NoRepeat;
+            public Func<string, bool> MatchesType;
+        }
+
+        private class GenContext
+        {
+            public List<List<MapNode>> Levels;
+            public int EndRow;
+            public List<MapNode> AllNodes = new List<MapNode>();
+            public Dictionary<MapNode, int> RowOf = new Dictionary<MapNode, int>();
+            public Dictionary<MapNode, int> IndexOf = new Dictionary<MapNode, int>();
+            public Dictionary<MapNode, List<MapNode>> Parents = new Dictionary<MapNode, List<MapNode>>();
+            public Dictionary<MapNode, HashSet<MapNode>> Ancestors = new Dictionary<MapNode, HashSet<MapNode>>();
+            public Dictionary<MapNode, HashSet<MapNode>> Descendants = new Dictionary<MapNode, HashSet<MapNode>>();
+            public Dictionary<string, HashSet<string>> TagsById = new Dictionary<string, HashSet<string>>();
+            public List<RuleLimits> Limits = new List<RuleLimits>();
+            public List<AdvancedRule> Advanced = new List<AdvancedRule>();
+            public HashSet<MapNode> Final = new HashSet<MapNode>();
+            public HashSet<int> RuleRows = new HashSet<int>();
+        }
+
+        private bool IsUsableAdvancedRule(AdvancedRule r)
+        {
+            if (r.SubjectKind != "Any" && string.IsNullOrEmpty(r.SubjectValue))
+                return false;
+            if (RelationNeedsTarget(r.Relation) && r.TargetKind != "Any" && string.IsNullOrEmpty(r.TargetValue))
+                return false;
+            return true;
+        }
+
+        private GenContext BuildGenContext(List<List<MapNode>> levels)
+        {
+            GenContext c = new GenContext { Levels = levels, EndRow = levels.Count - 1 };
+            List<CustomNodeTypeDefinition> all = AllRuleTypes();
+
+            foreach (CustomNodeTypeDefinition type in all)
+                c.TagsById[type.Id] = new HashSet<string>(ParseTags(type.Tags).Select(x => x.ToLowerInvariant()));
+
+            for (int row = 0; row < levels.Count; row++)
+                for (int i = 0; i < levels[row].Count; i++)
+                {
+                    MapNode node = levels[row][i];
+                    c.AllNodes.Add(node);
+                    c.RowOf[node] = row;
+                    c.IndexOf[node] = i;
+                    c.Parents[node] = new List<MapNode>();
+                }
+
+            foreach (MapNode node in c.AllNodes)
+                foreach (MapNode child in node.Children)
+                    if (c.Parents.ContainsKey(child))
+                        c.Parents[child].Add(node);
+
+            for (int row = 0; row < levels.Count; row++)
+                foreach (MapNode node in levels[row])
+                {
+                    HashSet<MapNode> anc = new HashSet<MapNode>();
+                    foreach (MapNode p in c.Parents[node])
+                    {
+                        anc.Add(p);
+                        HashSet<MapNode> up;
+                        if (c.Ancestors.TryGetValue(p, out up))
+                            anc.UnionWith(up);
+                    }
+                    c.Ancestors[node] = anc;
+                }
+
+            for (int row = levels.Count - 1; row >= 0; row--)
+                foreach (MapNode node in levels[row])
+                {
+                    HashSet<MapNode> desc = new HashSet<MapNode>();
+                    foreach (MapNode child in node.Children)
+                    {
+                        desc.Add(child);
+                        HashSet<MapNode> down;
+                        if (c.Descendants.TryGetValue(child, out down))
+                            desc.UnionWith(down);
+                    }
+                    c.Descendants[node] = desc;
+                }
+
+            foreach (CustomNodeTypeDefinition type in all)
+            {
+                if (!(type.MinRow > 0 || type.MaxRow > 0 || type.KeepClearOfEnd > 0 || type.MaxPerRow > 0 ||
+                      type.MaxPerMap > 0 || type.MinPerMap > 0 || type.NoRepeatLinked))
+                    continue;
+
+                string id = type.Id;
+                c.Limits.Add(new RuleLimits
+                {
+                    MinRow = type.MinRow,
+                    MaxRow = type.MaxRow,
+                    KeepClearOfEnd = type.KeepClearOfEnd,
+                    MaxPerRow = type.MaxPerRow,
+                    MaxPerMap = type.MaxPerMap,
+                    MinPerMap = type.MinPerMap,
+                    NoRepeat = type.NoRepeatLinked,
+                    MatchesType = x => x == id
+                });
+            }
+
+            foreach (TagRule tr in tagRules.Where(x => !x.IsEmpty() && !string.IsNullOrWhiteSpace(x.Tag)))
+            {
+                string tag = tr.Tag.Trim().ToLowerInvariant();
+                Dictionary<string, HashSet<string>> tags = c.TagsById;
+                c.Limits.Add(new RuleLimits
+                {
+                    MinRow = tr.MinRow,
+                    MaxRow = tr.MaxRow,
+                    KeepClearOfEnd = tr.KeepClearOfEnd,
+                    MaxPerRow = tr.MaxPerRow,
+                    MaxPerMap = tr.MaxPerMap,
+                    MinPerMap = tr.MinPerMap,
+                    NoRepeat = tr.NoRepeatLinked,
+                    MatchesType = x => x != null && tags.ContainsKey(x) && tags[x].Contains(tag)
+                });
+            }
+
+            c.Advanced = advancedRules.Where(IsUsableAdvancedRule).ToList();
+            return c;
+        }
+
+        private int CountIn(RuleLimits limit, IEnumerable<MapNode> nodes, GenContext c, bool finalOnly, MapNode exclude)
+        {
+            int n = 0;
+            foreach (MapNode node in nodes)
+            {
+                if (node == exclude)
+                    continue;
+                if (finalOnly && !c.Final.Contains(node))
+                    continue;
+                if (limit.MatchesType(RuleTypeId(node)))
+                    n++;
+            }
+            return n;
+        }
+
+        // Would putting typeId on this node respect every limit that covers it?
+        private bool LimitsAllow(GenContext c, int row, string typeId, MapNode node, bool finalOnly, bool rangeOnly)
+        {
+            foreach (RuleLimits limit in c.Limits)
+            {
+                if (!limit.MatchesType(typeId))
+                    continue;
+
+                if (limit.MinRow > 0 && row < limit.MinRow) return false;
+                if (limit.MaxRow > 0 && row > limit.MaxRow) return false;
+                if (limit.KeepClearOfEnd > 0 && c.EndRow - row <= limit.KeepClearOfEnd) return false;
+                if (rangeOnly)
+                    continue;
+
+                if (limit.MaxPerRow > 0 && CountIn(limit, c.Levels[row], c, finalOnly, node) >= limit.MaxPerRow) return false;
+                if (limit.MaxPerMap > 0 && CountIn(limit, c.AllNodes, c, finalOnly, node) >= limit.MaxPerMap) return false;
+
+                if (limit.NoRepeat)
+                {
+                    if (c.Parents[node].Any(p => limit.MatchesType(RuleTypeId(p)))) return false;
+                    if (!finalOnly && node.Children.Any(ch => limit.MatchesType(RuleTypeId(ch)))) return false;
+                }
+            }
+            return true;
+        }
+
         // strictness 2 = every limit, 1 = only the row range, 0 = weights only
-        private string PickConstrainedType(int row, int endRow, Dictionary<string, int> rowCounts,
-                                           Dictionary<string, int> mapCounts, List<MapNode> parents, int strictness)
+        private string PickType(GenContext c, MapNode node, int row, int strictness)
         {
             List<KeyValuePair<string, double>> options = new List<KeyValuePair<string, double>>();
 
-            foreach (CustomNodeTypeDefinition t in customNodeTypes)
+            foreach (CustomNodeTypeDefinition t in AllRuleTypes())
             {
                 if (t.Weight <= 0)
                     continue;
-                if (strictness >= 1 && !TypeAllowedOnRow(t, row, endRow))
+                if (strictness >= 1 && !LimitsAllow(c, row, t.Id, node, true, strictness == 1))
                     continue;
-                if (strictness >= 2)
-                {
-                    if (t.MaxPerRow > 0 && CountOf(rowCounts, t.Id) >= t.MaxPerRow) continue;
-                    if (t.MaxPerMap > 0 && CountOf(mapCounts, t.Id) >= t.MaxPerMap) continue;
-                    if (t.NoRepeatLinked && parents.Any(p => GetNodeTypeId(p) == t.Id)) continue;
-                }
                 options.Add(new KeyValuePair<string, double>(t.Id, t.Weight));
             }
-
-            int eventWeight = (int)WeightRandomEvent.Value;
-            if (eventWeight > 0)
-                options.Add(new KeyValuePair<string, double>(RandomEventId, eventWeight));
 
             return options.Count == 0 ? null : PickWeighted(options);
         }
 
-        private void ApplyRowRule(RowRule rule, List<MapNode> nodes, Dictionary<string, int> mapCounts)
+        private void ApplyRowRule(RowRule rule, List<MapNode> nodes)
         {
-            List<KeyValuePair<string, double>> pool = rule.Pool
-                .Where(x => x.Weight > 0 && (x.TypeId == RandomEventId || FindCustomType(x.TypeId) != null))
-                .Select(x => new KeyValuePair<string, double>(x.TypeId, x.Weight))
-                .ToList();
+            List<KeyValuePair<string, double>> pool = new List<KeyValuePair<string, double>>();
+
+            foreach (RowPoolEntry entry in rule.Pool)
+            {
+                if (entry.Weight <= 0)
+                    continue;
+
+                if (!string.IsNullOrEmpty(entry.Tag))
+                {
+                    if (TagOdds(entry.Tag).Count > 0)
+                        pool.Add(new KeyValuePair<string, double>("#" + entry.Tag, entry.Weight));
+                }
+                else if (entry.TypeId == RandomEventId || FindCustomType(entry.TypeId) != null)
+                {
+                    pool.Add(new KeyValuePair<string, double>(entry.TypeId, entry.Weight));
+                }
+            }
 
             if (pool.Count == 0)
                 return;   // nothing usable: leave the row as it was generated
 
-            string shared = rule.SameForWholeRow ? PickWeighted(pool) : null;
+            string shared = rule.SameForWholeRow ? ResolvePoolKey(PickWeighted(pool)) : null;
 
             foreach (MapNode node in nodes)
             {
-                string id = shared ?? PickWeighted(pool);
-                AssignGeneratedType(node, id);
-                Bump(mapCounts, id);
+                string id = shared ?? ResolvePoolKey(PickWeighted(pool));
+                if (id != null)
+                    AssignGeneratedType(node, id);
             }
         }
 
         // Re-decides every node's type while honouring the rules. The map's shape is not touched.
         private void ApplyGenerationRules(List<List<MapNode>> levels)
         {
+            lastRuleReport = null;
+
             if (!HasGenerationRules())
                 return;   // no rules: maps generate exactly as before
 
-            int endRow = levels.Count - 1;
-            if (endRow < 2)
+            if (levels.Count - 1 < 2)
                 return;
 
-            Dictionary<string, int> mapCounts = new Dictionary<string, int>();
-            HashSet<int> ruleRows = new HashSet<int>();
+            GenContext c = BuildGenContext(levels);
+            c.Final.UnionWith(levels[0]);
+            c.Final.UnionWith(levels[c.EndRow]);
 
-            for (int row = 1; row < endRow; row++)
+            for (int row = 1; row < c.EndRow; row++)
             {
-                List<MapNode> nodes = levels[row];
                 int thisRow = row;
-                RowRule rule = rowRules.FirstOrDefault(r => r.Matches(thisRow, endRow));
+                RowRule rule = rowRules.FirstOrDefault(r => r.Matches(thisRow, c.EndRow));
 
                 if (rule != null)
                 {
-                    ApplyRowRule(rule, nodes, mapCounts);
-                    ruleRows.Add(row);
+                    ApplyRowRule(rule, levels[row]);
+                    c.RuleRows.Add(row);
+                    c.Final.UnionWith(levels[row]);
                     continue;
                 }
 
-                Dictionary<string, int> rowCounts = new Dictionary<string, int>();
-                foreach (MapNode node in nodes)
+                foreach (MapNode node in levels[row])
                 {
-                    MapNode current = node;
-                    List<MapNode> parents = levels[row - 1].Where(p => p.Children.Contains(current)).ToList();
-
                     string id = null;
                     for (int strictness = 2; strictness >= 0 && id == null; strictness--)
-                        id = PickConstrainedType(row, endRow, rowCounts, mapCounts, parents, strictness);
+                        id = PickType(c, node, row, strictness);
 
-                    if (id == null)
-                        continue;   // every weight is zero: keep what was generated
-
-                    AssignGeneratedType(node, id);
-                    Bump(rowCounts, id);
-                    Bump(mapCounts, id);
+                    if (id != null)
+                        AssignGeneratedType(node, id);
+                    c.Final.Add(node);
                 }
             }
 
-            EnforceMinimums(levels, endRow, mapCounts, ruleRows);
+            EnforceMinimums(c);
+            RepairAdvancedRules(c);
         }
 
-        // "Min / map": swap nodes of other types for the required type, wherever the rules allow it.
-        private void EnforceMinimums(List<List<MapNode>> levels, int endRow, Dictionary<string, int> mapCounts, HashSet<int> ruleRows)
+        // Applies a type change only if every limit still holds; otherwise puts the old type back.
+        private bool TryChange(GenContext c, MapNode node, string newId)
         {
-            foreach (CustomNodeTypeDefinition t in customNodeTypes.Where(x => x.MinPerMap > 0))
+            string oldId = RuleTypeId(node);
+            int row;
+            if (oldId == newId || !c.RowOf.TryGetValue(node, out row) || row < 1 || row >= c.EndRow || c.RuleRows.Contains(row))
+                return false;
+
+            AssignGeneratedType(node, newId);
+
+            bool ok = LimitsAllow(c, row, newId, node, false, false);
+            if (ok)
+            {
+                foreach (RuleLimits limit in c.Limits)
+                {
+                    if (limit.MinPerMap > 0 && limit.MatchesType(oldId) && !limit.MatchesType(newId) &&
+                        CountIn(limit, c.AllNodes, c, false, null) < limit.MinPerMap)
+                    {
+                        ok = false;   // would drop another type below its guaranteed minimum
+                        break;
+                    }
+                }
+            }
+
+            if (!ok)
+                AssignGeneratedType(node, oldId);
+            return ok;
+        }
+
+        // "Min / map": swap nodes of other types for the required type or tag, wherever the rules allow it.
+        private void EnforceMinimums(GenContext c)
+        {
+            foreach (RuleLimits limit in c.Limits.Where(x => x.MinPerMap > 0))
             {
                 int guard = 0;
-                while (CountOf(mapCounts, t.Id) < t.MinPerMap && guard++ < 200)
+                while (CountIn(limit, c.AllNodes, c, false, null) < limit.MinPerMap && guard++ < 100)
                 {
-                    List<MapNode> candidates = new List<MapNode>();
+                    List<string> kinds = AllRuleTypes().Where(t => limit.MatchesType(t.Id)).Select(t => t.Id).ToList();
+                    if (kinds.Count == 0)
+                        break;
 
-                    for (int row = 1; row < endRow; row++)
+                    List<KeyValuePair<MapNode, string>> pairs = new List<KeyValuePair<MapNode, string>>();
+                    for (int row = 1; row < c.EndRow; row++)
                     {
-                        if (ruleRows.Contains(row) || !TypeAllowedOnRow(t, row, endRow))
+                        if (c.RuleRows.Contains(row))
                             continue;
+                        foreach (MapNode node in c.Levels[row])
+                            foreach (string kind in kinds)
+                                if (RuleTypeId(node) != kind)
+                                    pairs.Add(new KeyValuePair<MapNode, string>(node, kind));
+                    }
 
-                        int rowCount = levels[row].Count(n => GetNodeTypeId(n) == t.Id);
-                        if (t.MaxPerRow > 0 && rowCount >= t.MaxPerRow)
-                            continue;
-
-                        foreach (MapNode n in levels[row])
+                    Shuffle(pairs);
+                    bool done = false;
+                    foreach (KeyValuePair<MapNode, string> pair in pairs.Take(300))
+                    {
+                        if (TryChange(c, pair.Key, pair.Value))
                         {
-                            string currentId = GetNodeTypeId(n);
-                            if (currentId == t.Id)
-                                continue;
-
-                            // never take from a type that is already at its own minimum
-                            CustomNodeTypeDefinition currentType = FindCustomType(currentId);
-                            if (currentType != null && currentType.MinPerMap > 0 &&
-                                CountOf(mapCounts, currentId) <= currentType.MinPerMap)
-                                continue;
-
-                            if (t.NoRepeatLinked)
-                            {
-                                bool touches = n.Children.Any(c => GetNodeTypeId(c) == t.Id) ||
-                                               levels[row - 1].Any(p => p.Children.Contains(n) && GetNodeTypeId(p) == t.Id);
-                                if (touches)
-                                    continue;
-                            }
-
-                            candidates.Add(n);
+                            done = true;
+                            break;
                         }
                     }
 
-                    if (t.MaxPerMap > 0 && CountOf(mapCounts, t.Id) >= t.MaxPerMap)
+                    if (!done)
                         break;
-                    if (candidates.Count == 0)
-                        break;
-
-                    MapNode chosen = candidates[rng.Next(candidates.Count)];
-                    string oldId = GetNodeTypeId(chosen);
-                    if (oldId != null)
-                        mapCounts[oldId] = Math.Max(0, CountOf(mapCounts, oldId) - 1);
-
-                    AssignGeneratedType(chosen, t.Id);
-                    Bump(mapCounts, t.Id);
                 }
             }
+        }
+
+        // ---------------- advanced (conditional) rules ----------------
+
+        private static readonly string[] RelationCodes =
+        {
+            "DirectlyAbove", "DirectlyBelow", "SomewhereAbove", "SomewhereBelow", "LinkedTo", "Beside", "InRow",
+            "FirstInRow", "LastInRow", "LinksOut", "LinksIn", "RowAtLeast", "RowAtMost"
+        };
+
+        private static readonly string[] RelationNames =
+        {
+            "have a node directly above it (linking into it)",
+            "have a node directly below it (that it links to)",
+            "have a node somewhere above it (earlier on its path)",
+            "have a node somewhere below it (later on its path)",
+            "have a node linked to it (above or below)",
+            "have a node right beside it in its row",
+            "have another node in its row",
+            "be first in its row",
+            "be last in its row",
+            "have at least N links going down",
+            "have at least N links coming in from above",
+            "be in a row of at least N nodes",
+            "be in a row of at most N nodes"
+        };
+
+        private static bool RelationNeedsTarget(string relation)
+        {
+            int i = Array.IndexOf(RelationCodes, relation);
+            return i >= 0 && i <= 6;
+        }
+
+        private static bool RelationUsesNumber(string relation)
+        {
+            int i = Array.IndexOf(RelationCodes, relation);
+            return (i >= 0 && i <= 6) || i >= 9;
+        }
+
+        private bool SelectorMatches(GenContext c, string kind, string value, string typeId)
+        {
+            if (kind == "Any")
+                return true;
+            if (typeId == null)
+                return false;
+            if (kind == "Tag")
+            {
+                HashSet<string> tags;
+                return c.TagsById.TryGetValue(typeId, out tags) && tags.Contains((value ?? "").ToLowerInvariant());
+            }
+            return typeId == value;
+        }
+
+        private IEnumerable<MapNode> RelatedNodes(GenContext c, string relation, MapNode n)
+        {
+            switch (relation)
+            {
+                case "DirectlyAbove": return c.Parents[n];
+                case "DirectlyBelow": return n.Children;
+                case "SomewhereAbove": return c.Ancestors[n];
+                case "SomewhereBelow": return c.Descendants[n];
+                case "LinkedTo": return c.Parents[n].Concat(n.Children).Distinct();
+                case "Beside":
+                    {
+                        List<MapNode> row = c.Levels[c.RowOf[n]];
+                        int i = c.IndexOf[n];
+                        List<MapNode> list = new List<MapNode>();
+                        if (i > 0) list.Add(row[i - 1]);
+                        if (i < row.Count - 1) list.Add(row[i + 1]);
+                        return list;
+                    }
+                case "InRow": return c.Levels[c.RowOf[n]].Where(x => x != n);
+                default: return new List<MapNode>();
+            }
+        }
+
+        private bool IsViolated(GenContext c, AdvancedRule r, MapNode n)
+        {
+            int row = c.RowOf[n];
+            if (row < 1 || row >= c.EndRow)
+                return false;
+            if (r.FromRow > 0 && row < r.FromRow) return false;
+            if (r.ToRow > 0 && row > r.ToRow) return false;
+            if (!SelectorMatches(c, r.SubjectKind, r.SubjectValue, RuleTypeId(n)))
+                return false;
+
+            int need = Math.Max(1, r.Count);
+
+            if (RelationNeedsTarget(r.Relation))
+            {
+                int matches = RelatedNodes(c, r.Relation, n)
+                    .Count(m => SelectorMatches(c, r.TargetKind, r.TargetValue, RuleTypeId(m)));
+                return r.MustNot ? matches > 0 : matches < need;
+            }
+
+            bool holds;
+            switch (r.Relation)
+            {
+                case "FirstInRow": holds = c.IndexOf[n] == 0; break;
+                case "LastInRow": holds = c.IndexOf[n] == c.Levels[row].Count - 1; break;
+                case "LinksOut": holds = n.Children.Count >= need; break;
+                case "LinksIn": holds = c.Parents[n].Count >= need; break;
+                case "RowAtLeast": holds = c.Levels[row].Count >= need; break;
+                case "RowAtMost": holds = c.Levels[row].Count <= need; break;
+                default: holds = true; break;
+            }
+            return r.MustNot ? holds : !holds;
+        }
+
+        private List<KeyValuePair<int, MapNode>> FindViolations(GenContext c)
+        {
+            List<KeyValuePair<int, MapNode>> bad = new List<KeyValuePair<int, MapNode>>();
+            for (int i = 0; i < c.Advanced.Count; i++)
+                for (int row = 1; row < c.EndRow; row++)
+                    foreach (MapNode n in c.Levels[row])
+                        if (IsViolated(c, c.Advanced[i], n))
+                            bad.Add(new KeyValuePair<int, MapNode>(i, n));
+            return bad;
+        }
+
+        // Earlier rules count for more, so they win when rules conflict.
+        private int WeightedViolations(GenContext c)
+        {
+            int total = 0;
+            foreach (KeyValuePair<int, MapNode> v in FindViolations(c))
+                total += c.Advanced.Count - v.Key;
+            return total;
+        }
+
+        // Possible fixes for one broken rule: change the node itself, or change the nodes it is related to.
+        private List<KeyValuePair<MapNode, string>> ProposeMoves(GenContext c, AdvancedRule rule, MapNode subject)
+        {
+            List<KeyValuePair<MapNode, string>> moves = new List<KeyValuePair<MapNode, string>>();
+            List<CustomNodeTypeDefinition> usable = AllRuleTypes().Where(t => t.Weight > 0).ToList();
+
+            foreach (CustomNodeTypeDefinition t in usable)
+                moves.Add(new KeyValuePair<MapNode, string>(subject, t.Id));
+
+            if (RelationNeedsTarget(rule.Relation))
+            {
+                List<MapNode> related = RelatedNodes(c, rule.Relation, subject).ToList();
+
+                if (rule.MustNot)
+                {
+                    foreach (MapNode m in related.Where(x => SelectorMatches(c, rule.TargetKind, rule.TargetValue, RuleTypeId(x))))
+                        foreach (CustomNodeTypeDefinition t in usable)
+                            if (!SelectorMatches(c, rule.TargetKind, rule.TargetValue, t.Id))
+                                moves.Add(new KeyValuePair<MapNode, string>(m, t.Id));
+                }
+                else
+                {
+                    List<string> wanted = AllRuleTypes()
+                        .Where(t => rule.TargetKind != "Any" && SelectorMatches(c, rule.TargetKind, rule.TargetValue, t.Id))
+                        .Select(t => t.Id)
+                        .ToList();
+
+                    foreach (MapNode m in related)
+                        foreach (string id in wanted)
+                            moves.Add(new KeyValuePair<MapNode, string>(m, id));
+                }
+            }
+
+            return moves;
+        }
+
+        private void RepairAdvancedRules(GenContext c)
+        {
+            if (c.Advanced.Count == 0)
+                return;
+
+            int total = WeightedViolations(c);
+            int stalls = 0;
+
+            for (int iteration = 0; iteration < 400 && total > 0 && stalls < 60; iteration++)
+            {
+                List<KeyValuePair<int, MapNode>> bad = FindViolations(c);
+                if (bad.Count == 0)
+                    break;
+
+                KeyValuePair<int, MapNode> pick = bad[rng.Next(bad.Count)];
+                List<KeyValuePair<MapNode, string>> moves = ProposeMoves(c, c.Advanced[pick.Key], pick.Value);
+                Shuffle(moves);
+
+                bool improved = false;
+                foreach (KeyValuePair<MapNode, string> move in moves.Take(60))
+                {
+                    string oldId = RuleTypeId(move.Key);
+                    if (!TryChange(c, move.Key, move.Value))
+                        continue;
+
+                    int now = WeightedViolations(c);
+                    if (now < total)
+                    {
+                        total = now;
+                        improved = true;
+                        break;
+                    }
+                    AssignGeneratedType(move.Key, oldId);   // no better: undo
+                }
+
+                stalls = improved ? 0 : stalls + 1;
+            }
+
+            int left = FindViolations(c).Count;
+            if (left > 0)
+                lastRuleReport = left + " advanced-rule violation(s) could not be fixed on the last generated map. " +
+                                 "The rules may conflict with each other, or with limits and row rules.";
         }
 
         // ---------------- the dialog ----------------
@@ -2901,24 +3434,99 @@ namespace TheCommonersMap
             public string Text { get; set; }
         }
 
+        private class Choice
+        {
+            public string Id { get; set; }
+            public string Name { get; set; }
+        }
+
+        private string TypeNameById(string id)
+        {
+            if (id == "start") return "Start";
+            if (id == "end") return "End";
+            if (id == RandomEventId) return RandomEventDisplayName();
+            CustomNodeTypeDefinition type = FindCustomType(id);
+            return type == null ? "(removed type)" : type.Name;
+        }
+
         private string DescribeRowRule(RowRule rule)
         {
-            string where = rule.FromEnd
-                ? (rule.Row == 1 ? "Last row before End" : "Row " + rule.Row + " from the end")
-                : "Row " + rule.Row;
+            string where;
+            switch (rule.EffectiveMode())
+            {
+                case "FromEnd":
+                    where = rule.Row == 1 ? "Last row before End" : "Row " + rule.Row + " from the end";
+                    break;
+                case "Every":
+                    where = (rule.Row == 1 ? "Every row" : "Every " + rule.Row + " rows") + (rule.StartRow > 1 ? " from row " + rule.StartRow : "");
+                    break;
+                case "Odd":
+                    where = "Odd rows";
+                    break;
+                case "Even":
+                    where = "Even rows";
+                    break;
+                case "Middle":
+                    where = "Middle row";
+                    break;
+                default:
+                    where = "Row " + rule.Row;
+                    break;
+            }
 
             List<RowPoolEntry> active = rule.Pool.Where(x => x.Weight > 0).ToList();
             double total = active.Sum(x => x.Weight);
 
             string pool = string.Join(", ", active.Select(x =>
             {
-                string name = x.TypeId == RandomEventId
-                    ? "Random Event"
-                    : (FindCustomType(x.TypeId) == null ? "(removed type)" : FindCustomType(x.TypeId).Name);
+                string name = !string.IsNullOrEmpty(x.Tag) ? "#" + x.Tag : TypeNameById(x.TypeId);
                 return active.Count > 1 ? string.Format("{0} {1:0}%", name, x.Weight / total * 100) : name;
             }));
 
             return where + (rule.SameForWholeRow ? " (whole row the same)" : "") + ": " + pool;
+        }
+
+        private string SelectorText(string kind, string value, bool plural)
+        {
+            if (kind == "Any")
+                return plural ? "nodes" : "any node";
+            if (kind == "Tag")
+                return "#" + value;
+            return TypeNameById(value);
+        }
+
+        private string DescribeAdvancedRule(AdvancedRule r)
+        {
+            string subject = SelectorText(r.SubjectKind, r.SubjectValue, false);
+            string must = r.MustNot ? "must not" : "must";
+            int n = Math.Max(1, r.Count);
+            string rows = (r.FromRow > 0 || r.ToRow > 0)
+                ? "   (rows " + (r.FromRow > 0 ? r.FromRow.ToString() : "1") + (r.ToRow > 0 ? "-" + r.ToRow : "+") + ")"
+                : "";
+
+            string body;
+            string target = SelectorText(r.TargetKind, r.TargetValue, true);
+            string amount = (!r.MustNot && n > 1) ? "at least " + n + " " : (r.MustNot ? "" : "a ");
+
+            switch (r.Relation)
+            {
+                case "DirectlyAbove": body = "have " + amount + target + " directly above it"; break;
+                case "DirectlyBelow": body = "have " + amount + target + " directly below it"; break;
+                case "SomewhereAbove": body = "have " + amount + target + " somewhere above it"; break;
+                case "SomewhereBelow": body = "have " + amount + target + " somewhere below it"; break;
+                case "LinkedTo": body = "have " + amount + target + " linked to it"; break;
+                case "Beside": body = "have " + amount + target + " right beside it"; break;
+                case "InRow": body = "have " + amount + target + " elsewhere in its row"; break;
+                case "FirstInRow": body = "be first in its row"; break;
+                case "LastInRow": body = "be last in its row"; break;
+                case "LinksOut": body = "have at least " + n + " links going down"; break;
+                case "LinksIn": body = "have at least " + n + " links coming in"; break;
+                case "RowAtLeast": body = "be in a row of at least " + n + " nodes"; break;
+                case "RowAtMost": body = "be in a row of at most " + n + " nodes"; break;
+                default: body = r.Relation; break;
+            }
+
+            return subject + " " + must + " " + body + rows;
         }
 
         private static TextBox NumBox(string value)
@@ -2935,13 +3543,147 @@ namespace TheCommonersMap
             };
         }
 
+        // The "Appearance" tab of the Random Events dialog. apply() commits the changes.
+        private TabItem BuildRandomEventLookTab(Window window, out Action apply)
+        {
+            LandmarkStyle look = randomEventLook != null ? randomEventLook.Clone() : new LandmarkStyle();
+
+            StackPanel panel = new StackPanel { Margin = new Thickness(10) };
+            panel.Children.Add(new TextBlock
+            {
+                Text = "How the Random Event node looks until it is revealed. It can be renamed and restyled, but it can't be removed.",
+                Foreground = Brushes.Gray,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+
+            Action<string, UIElement> addField = (label, control) =>
+            {
+                panel.Children.Add(new TextBlock { Text = label, Foreground = Brushes.White, Margin = new Thickness(0, 6, 0, 2) });
+                panel.Children.Add(control);
+            };
+
+            TextBox name = new TextBox { Text = look.Name ?? "", Width = 300, HorizontalAlignment = HorizontalAlignment.Left };
+            TextBox color = new TextBox { Text = look.TextColor ?? "", Width = 300, HorizontalAlignment = HorizontalAlignment.Left };
+            addField("Name (blank = \"?\" on the node, \"Random Event\" in menus and rules)", name);
+            addField("Text color (blank = default, e.g. Cyan or #FF00FF00)", color);
+
+            string workingImageId = look.ImageId;
+            byte[] workingImageData = null;
+            string workingImageName = look.ImageName;
+
+            Image preview = new Image
+            {
+                Height = 56,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 6, 0, 4)
+            };
+            TextBlock imageLabel = new TextBlock { Foreground = Brushes.Gray, TextWrapping = TextWrapping.Wrap };
+            ComboBox modeBox = new ComboBox
+            {
+                ItemsSource = new[] { "Scale to fit (show everything)", "Crop to fill (no empty space)" },
+                SelectedIndex = string.Equals(look.ImageMode, "Crop", StringComparison.OrdinalIgnoreCase) ? 1 : 0,
+                Background = Brushes.White,
+                Foreground = Brushes.Black,
+                Width = 300,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+            Button chooseImage = new Button { Content = "Choose Image...", Width = 110, Margin = new Thickness(0, 0, 6, 0) };
+            Button clearImage = new Button { Content = "Use Text", Width = 80 };
+
+            Action refreshImageUi = () =>
+            {
+                BitmapImage currentImage = workingImageData != null ? DecodeImage(workingImageData) : GetTypeImage(workingImageId);
+                preview.Source = currentImage;
+                imageLabel.Text = currentImage == null
+                    ? "No image - the node shows its name as text."
+                    : (string.IsNullOrEmpty(workingImageName) ? "Image selected" : workingImageName);
+                modeBox.IsEnabled = currentImage != null;
+                clearImage.IsEnabled = currentImage != null;
+            };
+
+            chooseImage.Click += (s, e) =>
+            {
+                OpenFileDialog picker = new OpenFileDialog
+                {
+                    Filter = "Images|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.ico|All files|*.*"
+                };
+                if (picker.ShowDialog(window) != true)
+                    return;
+
+                byte[] data;
+                try { data = File.ReadAllBytes(picker.FileName); }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(window, ex.Message, "Could not read image", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+
+                if (DecodeImage(data) == null)
+                {
+                    MessageBox.Show(window, "That file could not be read as an image.", "Unsupported image", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+
+                workingImageData = data;
+                workingImageName = System.IO.Path.GetFileName(picker.FileName);
+                refreshImageUi();
+            };
+
+            clearImage.Click += (s, e) =>
+            {
+                workingImageData = null;
+                workingImageId = null;
+                workingImageName = null;
+                refreshImageUi();
+            };
+
+            panel.Children.Add(new TextBlock { Text = "Image (shown instead of the text)", Foreground = Brushes.White, Margin = new Thickness(0, 12, 0, 0) });
+            StackPanel imageButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
+            imageButtons.Children.Add(chooseImage);
+            imageButtons.Children.Add(clearImage);
+            panel.Children.Add(imageButtons);
+            panel.Children.Add(preview);
+            panel.Children.Add(imageLabel);
+            panel.Children.Add(modeBox);
+            refreshImageUi();
+
+            Action applyAction = () =>
+            {
+                look.Name = string.IsNullOrWhiteSpace(name.Text) ? null : name.Text.Trim();
+                look.TextColor = string.IsNullOrWhiteSpace(color.Text) ? null : color.Text.Trim();
+                look.ImageMode = modeBox.SelectedIndex == 1 ? "Crop" : "Fit";
+
+                if (workingImageData != null)
+                {
+                    string newImageId = Guid.NewGuid().ToString("N");
+                    imageStore[newImageId] = workingImageData;
+                    look.ImageId = newImageId;
+                    look.ImageName = workingImageName;
+                }
+                else
+                {
+                    look.ImageId = workingImageId;
+                    look.ImageName = workingImageId == null ? null : workingImageName;
+                }
+
+                bool plain = look.Name == null && look.TextColor == null && string.IsNullOrEmpty(look.ImageId);
+                randomEventLook = plain ? null : look;
+            };
+
+            apply = applyAction;
+            return new TabItem { Header = "Appearance", Content = panel };
+        }
+
         private void ShowGenerationRulesDialog()
         {
             Window window = new Window
             {
                 Title = "Generation Rules",
-                Width = 900,
-                Height = 640,
+                Width = 1000,
+                Height = 720,
                 Owner = this,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Background = Brushes.Black,
@@ -2954,7 +3696,21 @@ namespace TheCommonersMap
 
             TabControl tabs = new TabControl { Background = Brushes.Black, Foreground = Brushes.White };
 
-            // ---------------- TAB 1: per-type limits ----------------
+            List<CustomNodeTypeDefinition> ruleTypes = AllRuleTypes();   // custom types + the Random Event
+
+            string[] heads = { "First row", "Last row", "Not in last", "Max / row", "Max / map", "Min / map", "No repeat" };
+            string[] tips =
+            {
+                "Can't appear before this row (e.g. 4 = from row 4 onward).",
+                "Can't appear after this row.",
+                "Keeps it out of the last N rows before the End.",
+                "At most this many per row (e.g. 1 = one Chest per row).",
+                "At most this many on the whole map.",
+                "Guaranteed at least this many on the map, where the other rules allow.",
+                "A node can't be directly linked to another one covered by this rule."
+            };
+
+            // =============== TAB 1: tags and per-type limits ===============
             TabItem typeTab = new TabItem { Header = "Type Rules" };
             ScrollViewer typeScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
             StackPanel typePanel = new StackPanel { Margin = new Thickness(10) };
@@ -2962,29 +3718,24 @@ namespace TheCommonersMap
 
             typePanel.Children.Add(new TextBlock
             {
-                Text = "Limits applied while a map is generated.  0 = no limit.  Rows are counted from 1 = the first row after Start.",
+                Text = "Tags group types so rules can treat a whole group together (e.g. tag Battle and Mini Boss as \"combat\"). " +
+                       "Separate tags with commas. Limits apply while a map is generated.  0 = no limit.  " +
+                       "Rows are counted from 1 = the first row after Start.",
                 Foreground = Brushes.Gray,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 10)
             });
 
-            string[] heads = { "First row", "Last row", "Not in last", "Max / row", "Max / map", "Min / map", "No repeat" };
-            string[] tips =
-            {
-                "Can't appear before this row (e.g. 4 = from row 4 onward).",
-                "Can't appear after this row.",
-                "Keeps this type out of the last N rows before the End.",
-                "At most this many per row (e.g. 1 = one Chest per row).",
-                "At most this many on the whole map.",
-                "Guaranteed at least this many on the map, where the other rules allow.",
-                "A node can't be directly linked to another of the same type."
-            };
-
             Grid table = new Grid();
-            table.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160) });
+            table.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
+            table.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170) });
             for (int i = 0; i < heads.Length; i++)
-                table.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(78) });
+                table.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(74) });
             table.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            TextBlock tagHead = new TextBlock { Text = "Tags", Foreground = Brushes.White, Margin = new Thickness(2, 0, 0, 6) };
+            Grid.SetColumn(tagHead, 1);
+            table.Children.Add(tagHead);
 
             for (int i = 0; i < heads.Length; i++)
             {
@@ -2996,15 +3747,16 @@ namespace TheCommonersMap
                     HorizontalAlignment = HorizontalAlignment.Center,
                     Margin = new Thickness(0, 0, 0, 6)
                 };
-                Grid.SetColumn(head, i + 1);
+                Grid.SetColumn(head, i + 2);
                 table.Children.Add(head);
             }
 
+            Dictionary<string, TextBox> tagBoxes = new Dictionary<string, TextBox>();
             Dictionary<string, TextBox[]> numBoxes = new Dictionary<string, TextBox[]>();
             Dictionary<string, CheckBox> repeatBoxes = new Dictionary<string, CheckBox>();
 
             int tableRow = 1;
-            foreach (CustomNodeTypeDefinition type in customNodeTypes)
+            foreach (CustomNodeTypeDefinition type in ruleTypes)
             {
                 table.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -3018,6 +3770,19 @@ namespace TheCommonersMap
                 Grid.SetRow(name, tableRow);
                 table.Children.Add(name);
 
+                TextBox tags = new TextBox
+                {
+                    Text = type.Tags ?? "",
+                    Margin = new Thickness(2),
+                    Background = Brushes.Black,
+                    Foreground = Brushes.White,
+                    BorderBrush = Brushes.Gray
+                };
+                Grid.SetRow(tags, tableRow);
+                Grid.SetColumn(tags, 1);
+                table.Children.Add(tags);
+                tagBoxes[type.Id] = tags;
+
                 TextBox[] boxes =
                 {
                     NumBox(type.MinRow.ToString()), NumBox(type.MaxRow.ToString()), NumBox(type.KeepClearOfEnd.ToString()),
@@ -3026,7 +3791,7 @@ namespace TheCommonersMap
                 for (int i = 0; i < boxes.Length; i++)
                 {
                     Grid.SetRow(boxes[i], tableRow);
-                    Grid.SetColumn(boxes[i], i + 1);
+                    Grid.SetColumn(boxes[i], i + 2);
                     table.Children.Add(boxes[i]);
                 }
                 numBoxes[type.Id] = boxes;
@@ -3038,7 +3803,7 @@ namespace TheCommonersMap
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 Grid.SetRow(repeat, tableRow);
-                Grid.SetColumn(repeat, 7);
+                Grid.SetColumn(repeat, 8);
                 table.Children.Add(repeat);
                 repeatBoxes[type.Id] = repeat;
 
@@ -3046,18 +3811,138 @@ namespace TheCommonersMap
             }
 
             typePanel.Children.Add(table);
-            typePanel.Children.Add(new TextBlock
-            {
-                Text = "Random Event (?) has no limits here; use a Row Rule to control where it appears.",
-                Foreground = Brushes.Gray,
-                Margin = new Thickness(0, 12, 0, 0)
-            });
             typeTab.Content = typeScroll;
 
-            // ---------------- TAB 2: row rules ----------------
+            Func<List<string>> currentTags = () => tagBoxes.Values
+                .SelectMany(b => ParseTags(b.Text))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            // =============== TAB 2: tag rules ===============
+            TabItem tagTab = new TabItem { Header = "Tag Rules" };
+            ScrollViewer tagScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            StackPanel tagPanel = new StackPanel { Margin = new Thickness(10) };
+            tagScroll.Content = tagPanel;
+            tagTab.Content = tagScroll;
+
+            Dictionary<string, TagRule> tagState = new Dictionary<string, TagRule>(StringComparer.OrdinalIgnoreCase);
+            foreach (TagRule tr in tagRules)
+                if (!string.IsNullOrWhiteSpace(tr.Tag))
+                    tagState[tr.Tag.Trim()] = tr;
+
+            Dictionary<string, TextBox[]> tagNumBoxes = new Dictionary<string, TextBox[]>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, CheckBox> tagRepeatBoxes = new Dictionary<string, CheckBox>(StringComparer.OrdinalIgnoreCase);
+
+            Func<bool, bool> captureTagRules = report =>
+            {
+                foreach (KeyValuePair<string, TextBox[]> kv in tagNumBoxes)
+                {
+                    int[] v = new int[kv.Value.Length];
+                    for (int i = 0; i < v.Length; i++)
+                    {
+                        if (!int.TryParse(kv.Value[i].Text, out v[i]) || v[i] < 0)
+                        {
+                            if (report)
+                            {
+                                MessageBox.Show(window, "Tag \"" + kv.Key + "\": every limit must be a whole number, 0 or more.", "Generation Rules", MessageBoxButton.OK, MessageBoxImage.Warning);
+                                return false;
+                            }
+                            v[i] = 0;
+                        }
+                    }
+                    tagState[kv.Key] = new TagRule
+                    {
+                        Tag = kv.Key,
+                        MinRow = v[0],
+                        MaxRow = v[1],
+                        KeepClearOfEnd = v[2],
+                        MaxPerRow = v[3],
+                        MaxPerMap = v[4],
+                        MinPerMap = v[5],
+                        NoRepeatLinked = tagRepeatBoxes[kv.Key].IsChecked == true
+                    };
+                }
+                return true;
+            };
+
+            Action buildTagRules = () =>
+            {
+                captureTagRules(false);
+                tagNumBoxes.Clear();
+                tagRepeatBoxes.Clear();
+                tagPanel.Children.Clear();
+
+                tagPanel.Children.Add(new TextBlock
+                {
+                    Text = "Limits for a whole tag, counted across every type that carries it. For example, Max / row 1 on the tag \"special\" " +
+                           "allows one special node per row no matter which type it is; No repeat stops two linked nodes sharing the tag. " +
+                           "Tags come from the Type Rules tab.  0 = no limit.",
+                    Foreground = Brushes.Gray,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 0, 10)
+                });
+
+                List<string> tags = currentTags();
+                if (tags.Count == 0)
+                {
+                    tagPanel.Children.Add(new TextBlock { Text = "No tags yet. Add tags to your types in the Type Rules tab first.", Foreground = Brushes.White });
+                    return;
+                }
+
+                Grid grid = new Grid();
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(190) });
+                for (int i = 0; i < heads.Length; i++)
+                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(74) });
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                for (int i = 0; i < heads.Length; i++)
+                {
+                    TextBlock head = new TextBlock { Text = heads[i], ToolTip = tips[i], Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 6) };
+                    Grid.SetColumn(head, i + 1);
+                    grid.Children.Add(head);
+                }
+
+                int r = 1;
+                foreach (string tag in tags)
+                {
+                    grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                    TagRule state;
+                    if (!tagState.TryGetValue(tag, out state))
+                        state = new TagRule { Tag = tag };
+
+                    TextBlock label = new TextBlock { Text = "#" + tag, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
+                    Grid.SetRow(label, r);
+                    grid.Children.Add(label);
+
+                    TextBox[] boxes =
+                    {
+                        NumBox(state.MinRow.ToString()), NumBox(state.MaxRow.ToString()), NumBox(state.KeepClearOfEnd.ToString()),
+                        NumBox(state.MaxPerRow.ToString()), NumBox(state.MaxPerMap.ToString()), NumBox(state.MinPerMap.ToString())
+                    };
+                    for (int i = 0; i < boxes.Length; i++)
+                    {
+                        Grid.SetRow(boxes[i], r);
+                        Grid.SetColumn(boxes[i], i + 1);
+                        grid.Children.Add(boxes[i]);
+                    }
+
+                    CheckBox repeat = new CheckBox { IsChecked = state.NoRepeatLinked, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                    Grid.SetRow(repeat, r);
+                    Grid.SetColumn(repeat, 7);
+                    grid.Children.Add(repeat);
+
+                    tagNumBoxes[tag] = boxes;
+                    tagRepeatBoxes[tag] = repeat;
+                    r++;
+                }
+                tagPanel.Children.Add(grid);
+            };
+
+            // =============== TAB 3: row rules ===============
             TabItem rowTab = new TabItem { Header = "Row Rules" };
 
-            List<RowRule> working = rowRules.Select(r => r.Clone()).ToList();
+            List<RowRule> working = rowRules.Select(x => x.Clone()).ToList();
 
             Grid rowGrid = new Grid { Margin = new Thickness(10) };
             rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
@@ -3068,7 +3953,10 @@ namespace TheCommonersMap
 
             TextBlock rowHelp = new TextBlock
             {
-                Text = "A row rule limits one row to a pool of types, ignoring the normal weights. Use it for rows like \"all Chests\", \"only Battles\" or \"a Campfire right before the End\".",
+                Text = "A row rule limits the rows it matches to a pool of types and tags, ignoring the normal weights. " +
+                       "Rules are checked from the top of the list down and the first one that matches a row wins, so order = priority. " +
+                       "Put specific rules (like the middle row) above general ones (like every odd row). " +
+                       "The middle row is always a single row (the higher one if the map has two in the middle).",
                 Foreground = Brushes.Gray,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 8)
@@ -3077,21 +3965,22 @@ namespace TheCommonersMap
             Grid.SetColumnSpan(rowHelp, 2);
             rowGrid.Children.Add(rowHelp);
 
+            Style listItemStyle = new Style(typeof(ListBoxItem));
+            listItemStyle.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.White));
+            listItemStyle.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Black));
+            Trigger listSelected = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
+            listSelected.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.Black));
+            listSelected.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.LightGray));
+            listItemStyle.Triggers.Add(listSelected);
+
             ListBox rulesList = new ListBox
             {
                 Background = Brushes.Black,
                 Foreground = Brushes.White,
                 BorderBrush = Brushes.Gray,
-                DisplayMemberPath = "Text"
+                DisplayMemberPath = "Text",
+                ItemContainerStyle = listItemStyle
             };
-            Style itemStyle = new Style(typeof(ListBoxItem));
-            itemStyle.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.White));
-            itemStyle.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Black));
-            Trigger selected = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
-            selected.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.Black));
-            selected.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.LightGray));
-            itemStyle.Triggers.Add(selected);
-            rulesList.ItemContainerStyle = itemStyle;
             Grid.SetRow(rulesList, 1);
             rowGrid.Children.Add(rulesList);
 
@@ -3101,101 +3990,197 @@ namespace TheCommonersMap
             Grid.SetColumn(editorScroll, 1);
             rowGrid.Children.Add(editorScroll);
 
-            StackPanel rowLine = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
-            rowLine.Children.Add(new TextBlock { Text = "Row", Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
-            TextBox rowBox = NumBox("1");
-            rowLine.Children.Add(rowBox);
-            CheckBox fromEndBox = new CheckBox
+            string[] modeCodes = { "Row", "FromEnd", "Every", "Odd", "Even", "Middle" };
+            string[] modeNames =
             {
-                Content = "Count from the End (1 = last row before End)",
-                Foreground = Brushes.White,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(12, 0, 0, 0)
+                "A specific row", "A row counted from the End", "Every Nth row",
+                "Every odd row", "Every even row", "The middle row"
             };
-            rowLine.Children.Add(fromEndBox);
-            editor.Children.Add(rowLine);
+
+            editor.Children.Add(new TextBlock { Text = "Applies to", Foreground = Brushes.White, Margin = new Thickness(0, 0, 0, 2) });
+            ComboBox modeBox = new ComboBox
+            {
+                ItemsSource = modeNames,
+                SelectedIndex = 0,
+                Background = Brushes.White,
+                Foreground = Brushes.Black,
+                Width = 260,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            editor.Children.Add(modeBox);
+
+            StackPanel numberLine = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+            TextBlock numberLabel = new TextBlock { Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            TextBox rowBox = NumBox("1");
+            TextBlock numberHint = new TextBlock { Foreground = Brushes.Gray, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+            numberLine.Children.Add(numberLabel);
+            numberLine.Children.Add(rowBox);
+            numberLine.Children.Add(numberHint);
+            editor.Children.Add(numberLine);
+
+            StackPanel startLine = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+            startLine.Children.Add(new TextBlock { Text = "Starting at row", Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            TextBox startBox = NumBox("1");
+            startLine.Children.Add(startBox);
+            editor.Children.Add(startLine);
+
+            Action updateModeUi = () =>
+            {
+                string mode = modeCodes[Math.Max(0, modeBox.SelectedIndex)];
+                numberLine.Visibility = (mode == "Row" || mode == "FromEnd" || mode == "Every") ? Visibility.Visible : Visibility.Collapsed;
+                startLine.Visibility = mode == "Every" ? Visibility.Visible : Visibility.Collapsed;
+                numberLabel.Text = mode == "Every" ? "Every" : "Row";
+                numberHint.Text = mode == "FromEnd" ? "(1 = the last row before End)"
+                                : mode == "Every" ? "rows (3 = rows 3, 6, 9...)"
+                                : "(1 = the first row after Start)";
+            };
+            modeBox.SelectionChanged += (s, e) => updateModeUi();
+            updateModeUi();
 
             CheckBox sameBox = new CheckBox
             {
                 Content = "Every node in the row gets the same type (one roll for the row)",
                 Foreground = Brushes.White,
-                Margin = new Thickness(0, 0, 0, 10)
+                Margin = new Thickness(0, 4, 0, 10)
             };
             editor.Children.Add(sameBox);
 
             editor.Children.Add(new TextBlock
             {
-                Text = "Types allowed on this row (weight, 0 = not allowed)",
+                Text = "Types and tags allowed (weight, 0 = not allowed)",
                 Foreground = Brushes.White,
                 Margin = new Thickness(0, 0, 0, 4)
             });
 
-            List<KeyValuePair<string, string>> poolTypes = customNodeTypes
-                .Select(x => new KeyValuePair<string, string>(x.Id, x.Name))
-                .ToList();
-            poolTypes.Add(new KeyValuePair<string, string>(RandomEventId, "Random Event (?)"));
+            StackPanel poolPanel = new StackPanel();
+            editor.Children.Add(poolPanel);
 
             Dictionary<string, TextBox> poolBoxes = new Dictionary<string, TextBox>();
-            List<TextBox> poolBoxList = new List<TextBox>();
-            List<TextBlock> poolPercents = new List<TextBlock>();
+            Dictionary<string, string> poolValues = new Dictionary<string, string>();
 
-            foreach (KeyValuePair<string, string> pt in poolTypes)
+            Action buildPool = () =>
             {
-                TextBox box = CreateWeightBox(0);
-                TextBlock percent;
-                editor.Children.Add(CreateWeightRowWithPercent(pt.Value, box, out percent));
-                poolBoxes[pt.Key] = box;
-                poolBoxList.Add(box);
-                poolPercents.Add(percent);
-            }
-            WirePercentLabels(poolBoxList, poolPercents);
+                foreach (KeyValuePair<string, TextBox> kv in poolBoxes)
+                    poolValues[kv.Key] = kv.Value.Text;
+
+                poolBoxes.Clear();
+                poolPanel.Children.Clear();
+
+                List<TextBox> boxList = new List<TextBox>();
+                List<TextBlock> percentList = new List<TextBlock>();
+
+                Action<string, string> addRow = (key, label) =>
+                {
+                    string text;
+                    if (!poolValues.TryGetValue(key, out text))
+                        text = "0";
+
+                    TextBox box = CreateWeightBox(0);
+                    box.Text = text;
+                    TextBlock percent;
+                    poolPanel.Children.Add(CreateWeightRowWithPercent(label, box, out percent));
+                    poolBoxes[key] = box;
+                    boxList.Add(box);
+                    percentList.Add(percent);
+                };
+
+                foreach (CustomNodeTypeDefinition type in customNodeTypes)
+                    addRow(type.Id, type.Name);
+                addRow(RandomEventId, RandomEventDisplayName());
+
+                foreach (string tag in currentTags())
+                {
+                    // typed-in tags count immediately, so work out the odds from the boxes, not from saved data
+                    List<string> members = ruleTypes
+                        .Where(x => ParseTags(tagBoxes[x.Id].Text).Any(y => string.Equals(y, tag, StringComparison.OrdinalIgnoreCase)))
+                        .Select(x => x.Name + " " + string.Format("{0:0}%",
+                            (x.Weight > 0 ? x.Weight : 1) * 100.0 /
+                            ruleTypes.Where(z => ParseTags(tagBoxes[z.Id].Text).Any(y => string.Equals(y, tag, StringComparison.OrdinalIgnoreCase)))
+                                     .Sum(z => z.Weight > 0 ? z.Weight : 1)))
+                        .ToList();
+                    addRow("#" + tag, "#" + tag + "  (" + string.Join(", ", members) + ")");
+                }
+
+                WirePercentLabels(boxList, percentList);
+            };
+            buildPool();
 
             Action<RowRule> loadEditor = rule =>
             {
+                int modeIndex = Array.IndexOf(modeCodes, rule.EffectiveMode());
+                modeBox.SelectedIndex = modeIndex < 0 ? 0 : modeIndex;
                 rowBox.Text = rule.Row.ToString();
-                fromEndBox.IsChecked = rule.FromEnd;
+                startBox.Text = rule.StartRow.ToString();
                 sameBox.IsChecked = rule.SameForWholeRow;
+
                 foreach (KeyValuePair<string, TextBox> kv in poolBoxes)
                 {
-                    RowPoolEntry entry = rule.Pool.FirstOrDefault(x => x.TypeId == kv.Key);
+                    RowPoolEntry entry = kv.Key.StartsWith("#")
+                        ? rule.Pool.FirstOrDefault(x => !string.IsNullOrEmpty(x.Tag) && string.Equals(x.Tag, kv.Key.Substring(1), StringComparison.OrdinalIgnoreCase))
+                        : rule.Pool.FirstOrDefault(x => string.IsNullOrEmpty(x.Tag) && x.TypeId == kv.Key);
                     kv.Value.Text = entry == null ? "0" : entry.Weight.ToString();
                 }
             };
 
             Func<RowRule> readEditor = () =>
             {
-                int row;
-                if (!int.TryParse(rowBox.Text, out row) || row < 1)
+                string mode = modeCodes[Math.Max(0, modeBox.SelectedIndex)];
+                int row = 1, start = 1;
+
+                if (mode == "Row" || mode == "FromEnd" || mode == "Every")
                 {
-                    MessageBox.Show(window, "Row must be a whole number, 1 or more.", "Row Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    if (!int.TryParse(rowBox.Text, out row) || row < 1)
+                    {
+                        MessageBox.Show(window, "That number must be a whole number, 1 or more.", "Row Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return null;
+                    }
+                }
+                if (mode == "Every" && (!int.TryParse(startBox.Text, out start) || start < 1))
+                {
+                    MessageBox.Show(window, "\"Starting at row\" must be a whole number, 1 or more.", "Row Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return null;
                 }
 
-                RowRule rule = new RowRule { Row = row, FromEnd = fromEndBox.IsChecked == true, SameForWholeRow = sameBox.IsChecked == true };
-                foreach (KeyValuePair<string, string> pt in poolTypes)
+                RowRule rule = new RowRule
+                {
+                    Mode = mode,
+                    FromEnd = mode == "FromEnd",
+                    Row = row,
+                    StartRow = start,
+                    SameForWholeRow = sameBox.IsChecked == true
+                };
+
+                foreach (KeyValuePair<string, TextBox> kv in poolBoxes)
                 {
                     double weight;
-                    if (!double.TryParse(poolBoxes[pt.Key].Text, out weight) || weight < 0)
+                    if (!double.TryParse(kv.Value.Text, out weight) || weight < 0)
                     {
                         MessageBox.Show(window, "Weights must be numbers, 0 or more.", "Row Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
                         return null;
                     }
-                    if (weight > 0)
-                        rule.Pool.Add(new RowPoolEntry { TypeId = pt.Key, Weight = weight });
+                    if (weight <= 0)
+                        continue;
+
+                    if (kv.Key.StartsWith("#"))
+                        rule.Pool.Add(new RowPoolEntry { Tag = kv.Key.Substring(1), Weight = weight });
+                    else
+                        rule.Pool.Add(new RowPoolEntry { TypeId = kv.Key, Weight = weight });
                 }
 
                 if (rule.Pool.Count == 0)
                 {
-                    MessageBox.Show(window, "Give at least one type a weight above 0.", "Row Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show(window, "Give at least one type or tag a weight above 0.", "Row Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return null;
                 }
                 return rule;
             };
 
-            Action<RowRule> refreshList = null;
-            refreshList = select =>
+            Action<RowRule> refreshList = select =>
             {
-                List<RuleRow> items = working.Select(r => new RuleRow { Rule = r, Text = DescribeRowRule(r) }).ToList();
+                List<RuleRow> items = working
+                    .Select((r, i) => new RuleRow { Rule = r, Text = (i + 1) + ".  " + DescribeRowRule(r) })
+                    .ToList();
                 rulesList.ItemsSource = items;
                 if (select != null)
                     rulesList.SelectedItem = items.FirstOrDefault(i => i.Rule == select);
@@ -3215,9 +4200,11 @@ namespace TheCommonersMap
             };
 
             StackPanel ruleButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
-            Button addRule = new Button { Content = "Add Rule", Width = 90, Margin = new Thickness(0, 0, 6, 0) };
-            Button updateRule = new Button { Content = "Update Rule", Width = 90, Margin = new Thickness(0, 0, 6, 0) };
-            Button removeRule = new Button { Content = "Remove", Width = 90 };
+            Button addRule = new Button { Content = "Add Rule", Width = 84, Margin = new Thickness(0, 0, 6, 0) };
+            Button updateRule = new Button { Content = "Update Rule", Width = 84, Margin = new Thickness(0, 0, 6, 0) };
+            Button removeRule = new Button { Content = "Remove", Width = 84, Margin = new Thickness(0, 0, 20, 0) };
+            Button moveUp = new Button { Content = "Move Up", Width = 84, Margin = new Thickness(0, 0, 6, 0) };
+            Button moveDown = new Button { Content = "Move Down", Width = 84 };
 
             addRule.Click += (s, e) =>
             {
@@ -3244,10 +4231,32 @@ namespace TheCommonersMap
                 working.Remove(old);
                 refreshList(null);
             };
+            moveUp.Click += (s, e) =>
+            {
+                RowRule rule = currentRule();
+                int index = rule == null ? -1 : working.IndexOf(rule);
+                if (index <= 0)
+                    return;
+                working.RemoveAt(index);
+                working.Insert(index - 1, rule);
+                refreshList(rule);
+            };
+            moveDown.Click += (s, e) =>
+            {
+                RowRule rule = currentRule();
+                int index = rule == null ? -1 : working.IndexOf(rule);
+                if (index < 0 || index >= working.Count - 1)
+                    return;
+                working.RemoveAt(index);
+                working.Insert(index + 1, rule);
+                refreshList(rule);
+            };
 
             ruleButtons.Children.Add(addRule);
             ruleButtons.Children.Add(updateRule);
             ruleButtons.Children.Add(removeRule);
+            ruleButtons.Children.Add(moveUp);
+            ruleButtons.Children.Add(moveDown);
             Grid.SetRow(ruleButtons, 2);
             Grid.SetColumnSpan(ruleButtons, 2);
             rowGrid.Children.Add(ruleButtons);
@@ -3255,12 +4264,341 @@ namespace TheCommonersMap
             refreshList(null);
             rowTab.Content = rowGrid;
 
+            // =============== TAB 4: advanced rules ===============
+            TabItem advTab = new TabItem { Header = "Advanced Rules" };
+
+            List<AdvancedRule> advWorking = advancedRules.Select(x => x.Clone()).ToList();
+
+            Grid advGrid = new Grid { Margin = new Thickness(10) };
+            advGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+            advGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
+            advGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            advGrid.RowDefinitions.Add(new RowDefinition());
+            advGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            TextBlock advHelp = new TextBlock
+            {
+                Text = "Precise conditions, checked on the finished map and fixed by swapping node types. \"Above\" means toward the Start, " +
+                       "\"below\" toward the End. When rules conflict, the ones higher in the list win. " +
+                       "Example: Shop must have a Campfire directly below it; Chest must not have a Chest directly above it." +
+                       (lastRuleReport == null ? "" : "\n\nLast generation: " + lastRuleReport),
+                Foreground = Brushes.Gray,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            Grid.SetRow(advHelp, 0);
+            Grid.SetColumnSpan(advHelp, 2);
+            advGrid.Children.Add(advHelp);
+
+            ListBox advList = new ListBox
+            {
+                Background = Brushes.Black,
+                Foreground = Brushes.White,
+                BorderBrush = Brushes.Gray,
+                DisplayMemberPath = "Text",
+                ItemContainerStyle = listItemStyle
+            };
+            ScrollViewer.SetHorizontalScrollBarVisibility(advList, ScrollBarVisibility.Disabled);
+            Grid.SetRow(advList, 1);
+            advGrid.Children.Add(advList);
+
+            StackPanel advEditor = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
+            ScrollViewer advScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = advEditor };
+            Grid.SetRow(advScroll, 1);
+            Grid.SetColumn(advScroll, 1);
+            advGrid.Children.Add(advScroll);
+
+            string[] kindCodes = { "Any", "Type", "Tag" };
+            string[] kindNames = { "Any node", "A type", "A tag" };
+
+            Func<string, bool, List<Choice>> choicesFor = (kind, includeEnds) =>
+            {
+                List<Choice> list = new List<Choice>();
+                if (kind == "Type")
+                {
+                    if (includeEnds)
+                        list.Add(new Choice { Id = "start", Name = "Start" });
+                    foreach (CustomNodeTypeDefinition type in customNodeTypes)
+                        list.Add(new Choice { Id = type.Id, Name = type.Name });
+                    list.Add(new Choice { Id = RandomEventId, Name = RandomEventDisplayName() });
+                    if (includeEnds)
+                        list.Add(new Choice { Id = "end", Name = "End" });
+                }
+                else if (kind == "Tag")
+                {
+                    foreach (string tag in currentTags())
+                        list.Add(new Choice { Id = tag, Name = "#" + tag });
+                }
+                return list;
+            };
+
+            // subject / target pickers: a kind box and a value box that follows it
+            Func<string, bool, StackPanel> makePicker = null;
+            Dictionary<string, ComboBox> pickerKind = new Dictionary<string, ComboBox>();
+            Dictionary<string, ComboBox> pickerValue = new Dictionary<string, ComboBox>();
+            Dictionary<string, bool> pickerEnds = new Dictionary<string, bool>();
+
+            Action<string> refillValues = name =>
+            {
+                ComboBox kindBox = pickerKind[name];
+                ComboBox valueBox = pickerValue[name];
+                string kind = kindCodes[Math.Max(0, kindBox.SelectedIndex)];
+                string previous = (valueBox.SelectedItem as Choice) == null ? null : ((Choice)valueBox.SelectedItem).Id;
+
+                List<Choice> choices = choicesFor(kind, pickerEnds[name]);
+                valueBox.ItemsSource = choices;
+                valueBox.DisplayMemberPath = "Name";
+                valueBox.Visibility = kind == "Any" ? Visibility.Collapsed : Visibility.Visible;
+                valueBox.SelectedItem = choices.FirstOrDefault(x => x.Id == previous) ?? choices.FirstOrDefault();
+            };
+
+            makePicker = (name, includeEnds) =>
+            {
+                StackPanel line = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+                ComboBox kindBox = new ComboBox { ItemsSource = kindNames, SelectedIndex = 1, Width = 110, Background = Brushes.White, Foreground = Brushes.Black, Margin = new Thickness(0, 0, 6, 0) };
+                ComboBox valueBox = new ComboBox { Width = 170, Background = Brushes.White, Foreground = Brushes.Black };
+                pickerKind[name] = kindBox;
+                pickerValue[name] = valueBox;
+                pickerEnds[name] = includeEnds;
+                kindBox.SelectionChanged += (s, e) => refillValues(name);
+                line.Children.Add(kindBox);
+                line.Children.Add(valueBox);
+                refillValues(name);
+                return line;
+            };
+
+            advEditor.Children.Add(new TextBlock { Text = "Subject (the node the rule is about)", Foreground = Brushes.White, Margin = new Thickness(0, 0, 0, 2) });
+            advEditor.Children.Add(makePicker("subject", false));
+
+            StackPanel mustLine = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+            ComboBox mustBox = new ComboBox { ItemsSource = new[] { "must", "must not" }, SelectedIndex = 0, Width = 80, Background = Brushes.White, Foreground = Brushes.Black, Margin = new Thickness(0, 0, 6, 0) };
+            ComboBox relationBox = new ComboBox { ItemsSource = RelationNames, SelectedIndex = 1, Width = 330, Background = Brushes.White, Foreground = Brushes.Black };
+            mustLine.Children.Add(mustBox);
+            mustLine.Children.Add(relationBox);
+            advEditor.Children.Add(mustLine);
+
+            StackPanel targetBlock = new StackPanel();
+            targetBlock.Children.Add(new TextBlock { Text = "...of this kind of node", Foreground = Brushes.White, Margin = new Thickness(0, 0, 0, 2) });
+            targetBlock.Children.Add(makePicker("target", true));
+            advEditor.Children.Add(targetBlock);
+
+            StackPanel countLine = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+            TextBlock countLabel = new TextBlock { Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            TextBox countBox = NumBox("1");
+            countLine.Children.Add(countLabel);
+            countLine.Children.Add(countBox);
+            advEditor.Children.Add(countLine);
+
+            StackPanel scopeLine = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 6) };
+            scopeLine.Children.Add(new TextBlock { Text = "Only for rows", Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            TextBox fromBox = NumBox("0");
+            scopeLine.Children.Add(fromBox);
+            scopeLine.Children.Add(new TextBlock { Text = "to", Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) });
+            TextBox toBox = NumBox("0");
+            scopeLine.Children.Add(toBox);
+            scopeLine.Children.Add(new TextBlock { Text = "(0 = no limit)", Foreground = Brushes.Gray, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) });
+            advEditor.Children.Add(scopeLine);
+
+            Action updateAdvUi = () =>
+            {
+                string relation = RelationCodes[Math.Max(0, relationBox.SelectedIndex)];
+                targetBlock.Visibility = RelationNeedsTarget(relation) ? Visibility.Visible : Visibility.Collapsed;
+                countLine.Visibility = RelationUsesNumber(relation) ? Visibility.Visible : Visibility.Collapsed;
+                countLabel.Text = RelationNeedsTarget(relation) ? "At least how many (when it must)" : "N =";
+            };
+            relationBox.SelectionChanged += (s, e) => updateAdvUi();
+            updateAdvUi();
+
+            Action<string, string, string> setPicker = (name, kind, value) =>
+            {
+                int k = Array.IndexOf(kindCodes, kind);
+                pickerKind[name].SelectedIndex = k < 0 ? 1 : k;
+                refillValues(name);
+                ComboBox valueBox = pickerValue[name];
+                List<Choice> choices = valueBox.ItemsSource as List<Choice>;
+                if (choices != null)
+                    valueBox.SelectedItem = choices.FirstOrDefault(x => x.Id == value) ?? valueBox.SelectedItem;
+            };
+
+            Func<string, string> pickerKindOf = name => kindCodes[Math.Max(0, pickerKind[name].SelectedIndex)];
+            Func<string, string> pickerValueOf = name =>
+            {
+                Choice c = pickerValue[name].SelectedItem as Choice;
+                return c == null ? null : c.Id;
+            };
+
+            Action<AdvancedRule> loadAdv = rule =>
+            {
+                setPicker("subject", rule.SubjectKind, rule.SubjectValue);
+                setPicker("target", rule.TargetKind, rule.TargetValue);
+                mustBox.SelectedIndex = rule.MustNot ? 1 : 0;
+                int ri = Array.IndexOf(RelationCodes, rule.Relation);
+                relationBox.SelectedIndex = ri < 0 ? 1 : ri;
+                countBox.Text = rule.Count.ToString();
+                fromBox.Text = rule.FromRow.ToString();
+                toBox.Text = rule.ToRow.ToString();
+                updateAdvUi();
+            };
+
+            Func<AdvancedRule> readAdv = () =>
+            {
+                AdvancedRule rule = new AdvancedRule
+                {
+                    SubjectKind = pickerKindOf("subject"),
+                    SubjectValue = pickerValueOf("subject"),
+                    TargetKind = pickerKindOf("target"),
+                    TargetValue = pickerValueOf("target"),
+                    MustNot = mustBox.SelectedIndex == 1,
+                    Relation = RelationCodes[Math.Max(0, relationBox.SelectedIndex)]
+                };
+
+                int count, from, to;
+                if (!int.TryParse(countBox.Text, out count) || count < 1) count = rule.Relation == "RowAtMost" ? -1 : 1;
+                if (count < 1)
+                {
+                    MessageBox.Show(window, "N must be a whole number, 1 or more.", "Advanced Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return null;
+                }
+                if (!int.TryParse(fromBox.Text, out from) || from < 0 || !int.TryParse(toBox.Text, out to) || to < 0)
+                {
+                    MessageBox.Show(window, "The row limits must be whole numbers, 0 or more.", "Advanced Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return null;
+                }
+                rule.Count = count;
+                rule.FromRow = from;
+                rule.ToRow = to;
+
+                if (rule.SubjectKind != "Any" && string.IsNullOrEmpty(rule.SubjectValue))
+                {
+                    MessageBox.Show(window, "Pick the subject type or tag first (add tags in the Type Rules tab).", "Advanced Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return null;
+                }
+                if (RelationNeedsTarget(rule.Relation) && rule.TargetKind != "Any" && string.IsNullOrEmpty(rule.TargetValue))
+                {
+                    MessageBox.Show(window, "Pick the target type or tag first (add tags in the Type Rules tab).", "Advanced Rule", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return null;
+                }
+                return rule;
+            };
+
+            Action<AdvancedRule> refreshAdv = select =>
+            {
+                List<RuleRow> items = advWorking
+                    .Select((r, i) => new RuleRow { Rule = null, Text = (i + 1) + ".  " + DescribeAdvancedRule(r) })
+                    .ToList();
+                // keep the rule object next to its text through the list index
+                advList.ItemsSource = items;
+                if (select != null)
+                {
+                    int index = advWorking.IndexOf(select);
+                    if (index >= 0)
+                        advList.SelectedIndex = index;
+                }
+            };
+
+            advList.SelectionChanged += (s, e) =>
+            {
+                int index = advList.SelectedIndex;
+                if (index >= 0 && index < advWorking.Count)
+                    loadAdv(advWorking[index]);
+            };
+
+            StackPanel advButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+            Button addAdv = new Button { Content = "Add Rule", Width = 84, Margin = new Thickness(0, 0, 6, 0) };
+            Button updateAdv = new Button { Content = "Update Rule", Width = 84, Margin = new Thickness(0, 0, 6, 0) };
+            Button removeAdv = new Button { Content = "Remove", Width = 84, Margin = new Thickness(0, 0, 20, 0) };
+            Button advUp = new Button { Content = "Move Up", Width = 84, Margin = new Thickness(0, 0, 6, 0) };
+            Button advDown = new Button { Content = "Move Down", Width = 84 };
+
+            addAdv.Click += (s, e) =>
+            {
+                AdvancedRule rule = readAdv();
+                if (rule == null)
+                    return;
+                advWorking.Add(rule);
+                refreshAdv(rule);
+            };
+            updateAdv.Click += (s, e) =>
+            {
+                int index = advList.SelectedIndex;
+                AdvancedRule rule = readAdv();
+                if (index < 0 || index >= advWorking.Count || rule == null)
+                    return;
+                advWorking[index] = rule;
+                refreshAdv(rule);
+            };
+            removeAdv.Click += (s, e) =>
+            {
+                int index = advList.SelectedIndex;
+                if (index < 0 || index >= advWorking.Count)
+                    return;
+                advWorking.RemoveAt(index);
+                refreshAdv(null);
+            };
+            advUp.Click += (s, e) =>
+            {
+                int index = advList.SelectedIndex;
+                if (index <= 0 || index >= advWorking.Count)
+                    return;
+                AdvancedRule rule = advWorking[index];
+                advWorking.RemoveAt(index);
+                advWorking.Insert(index - 1, rule);
+                refreshAdv(rule);
+            };
+            advDown.Click += (s, e) =>
+            {
+                int index = advList.SelectedIndex;
+                if (index < 0 || index >= advWorking.Count - 1)
+                    return;
+                AdvancedRule rule = advWorking[index];
+                advWorking.RemoveAt(index);
+                advWorking.Insert(index + 1, rule);
+                refreshAdv(rule);
+            };
+
+            advButtons.Children.Add(addAdv);
+            advButtons.Children.Add(updateAdv);
+            advButtons.Children.Add(removeAdv);
+            advButtons.Children.Add(advUp);
+            advButtons.Children.Add(advDown);
+            Grid.SetRow(advButtons, 2);
+            Grid.SetColumnSpan(advButtons, 2);
+            advGrid.Children.Add(advButtons);
+
+            refreshAdv(null);
+            advTab.Content = advGrid;
+
+            // tag-dependent tabs follow whatever is typed in the Type Rules tab
+            buildTagRules();
+            tabs.SelectionChanged += (s, e) =>
+            {
+                if (e.OriginalSource != tabs)
+                    return;
+
+                if (tabs.SelectedItem == tagTab)
+                    buildTagRules();
+                else if (tabs.SelectedItem == rowTab)
+                {
+                    buildPool();
+                    RowRule rule = currentRule();
+                    if (rule != null)
+                        loadEditor(rule);
+                }
+                else if (tabs.SelectedItem == advTab)
+                {
+                    refillValues("subject");
+                    refillValues("target");
+                }
+            };
+
             tabs.Items.Add(typeTab);
+            tabs.Items.Add(tagTab);
             tabs.Items.Add(rowTab);
+            tabs.Items.Add(advTab);
             Grid.SetRow(tabs, 0);
             root.Children.Add(tabs);
 
-            // ---------------- Save / Cancel ----------------
+            // =============== Save / Cancel ===============
             StackPanel bottom = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
             Button save = new Button { Content = "Save", Width = 80, Margin = new Thickness(0, 0, 6, 0) };
             Button cancel = new Button { Content = "Cancel", Width = 80 };
@@ -3269,7 +4607,7 @@ namespace TheCommonersMap
             {
                 Dictionary<string, int[]> parsed = new Dictionary<string, int[]>();
 
-                foreach (CustomNodeTypeDefinition type in customNodeTypes)
+                foreach (CustomNodeTypeDefinition type in ruleTypes)
                 {
                     TextBox[] boxes = numBoxes[type.Id];
                     int[] values = new int[boxes.Length];
@@ -3289,7 +4627,10 @@ namespace TheCommonersMap
                     parsed[type.Id] = values;
                 }
 
-                foreach (CustomNodeTypeDefinition type in customNodeTypes)
+                if (!captureTagRules(true))
+                    return;
+
+                foreach (CustomNodeTypeDefinition type in ruleTypes)
                 {
                     int[] v = parsed[type.Id];
                     type.MinRow = v[0];
@@ -3299,10 +4640,19 @@ namespace TheCommonersMap
                     type.MaxPerMap = v[4];
                     type.MinPerMap = v[5];
                     type.NoRepeatLinked = repeatBoxes[type.Id].IsChecked == true;
+                    type.Tags = string.Join(", ", ParseTags(tagBoxes[type.Id].Text));
                 }
+
+                // keep rules only for tags that still exist
+                List<string> liveTags = currentTags();
+                tagRules = tagState.Values
+                    .Where(x => !x.IsEmpty() && liveTags.Any(y => string.Equals(y, x.Tag, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
 
                 rowRules.Clear();
                 rowRules.AddRange(working);
+
+                advancedRules = advWorking.Select(x => x.Clone()).ToList();
                 window.Close();
             };
             cancel.Click += (s, e) => window.Close();

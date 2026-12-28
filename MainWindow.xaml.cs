@@ -53,6 +53,7 @@ namespace TheCommonersMap
             public int MaxPerMap { get; set; }
             public int MinPerMap { get; set; }
             public bool NoRepeatLinked { get; set; }
+            public string Tags { get; set; }
 
             // Optional image shown instead of text. ImageMode is "Fit" or "Crop".
             public string ImageId { get; set; }
@@ -2068,7 +2069,7 @@ namespace TheCommonersMap
                 case NodeType.Anvil: return "Anvil";
                 case NodeType.Scientist: return "Scientist";
                 case NodeType.Campfire: return "Campfire";
-                case NodeType.RandomEvent: return "Random Event";
+                case NodeType.RandomEvent: return RandomEventDisplayName();
                 default: return type.ToString();
             }
         }
@@ -3078,6 +3079,7 @@ namespace TheCommonersMap
             saveData.StartTemplate = startTemplate;
             saveData.EndTemplate = endTemplate;
             saveData.RowRules = rowRules;
+            saveData.RandomEventLook = randomEventLook;
 
             saveData.RandomEventSpecialWeight = randomEventSpecialWeight;
             saveData.RandomEventNodeWeight = randomEventNodeWeight;
@@ -3300,6 +3302,7 @@ namespace TheCommonersMap
             startTemplate = saveData.StartTemplate;
             endTemplate = saveData.EndTemplate;
             rowRules = saveData.RowRules ?? new List<RowRule>();
+            randomEventLook = saveData.RandomEventLook;
             loadingVersion = saveData.Version;
 
             advancedSettings = saveData.AdvancedSettings ?? new AdvancedSettings();
@@ -3574,6 +3577,7 @@ namespace TheCommonersMap
         public LandmarkStyle StartTemplate { get; set; }
         public LandmarkStyle EndTemplate { get; set; }
         public List<RowRule> RowRules { get; set; }
+        public LandmarkStyle RandomEventLook { get; set; }
 
         // Keep this LAST: it is serialized in declaration order, so the (large) base64
         // image data ends up at the bottom of the .cmap file.
