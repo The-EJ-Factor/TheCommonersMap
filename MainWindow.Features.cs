@@ -122,6 +122,8 @@ namespace TheCommonersMap
         public int FromRow { get; set; }   // 0 = no limit
         public int ToRow { get; set; }     // 0 = no limit
 
+        public bool Reshape { get; set; }
+
         public AdvancedRule Clone()
         {
             return (AdvancedRule)MemberwiseClone();
@@ -3148,6 +3150,7 @@ namespace TheCommonersMap
 
             EnforceMinimums(c);
             RepairAdvancedRules(c);
+            ReshapeStructure(levels, c);
         }
 
         // Applies a type change only if every limit still holds; otherwise puts the old type back.
@@ -3317,8 +3320,8 @@ namespace TheCommonersMap
             {
                 case "FirstInRow": holds = c.IndexOf[n] == 0; break;
                 case "LastInRow": holds = c.IndexOf[n] == c.Levels[row].Count - 1; break;
-                case "LinksOut": holds = n.Children.Count >= need; break;
-                case "LinksIn": holds = c.Parents[n].Count >= need; break;
+                case "LinksOut": holds = n.Children.Count >= (r.Reshape && !r.MustNot ? Math.Min(need, c.Levels[row + 1].Count) : need); break;
+                case "LinksIn": holds = c.Parents[n].Count >= (r.Reshape && !r.MustNot ? Math.Min(need, c.Levels[row - 1].Count) : need); break;
                 case "RowAtLeast": holds = c.Levels[row].Count >= need; break;
                 case "RowAtMost": holds = c.Levels[row].Count <= need; break;
                 default: holds = true; break;
@@ -3353,7 +3356,7 @@ namespace TheCommonersMap
             List<CustomNodeTypeDefinition> usable = AllRuleTypes().Where(t => t.Weight > 0).ToList();
 
             foreach (CustomNodeTypeDefinition t in usable)
-                moves.Add(new KeyValuePair<MapNode, string>(subject, t.Id));
+                if (!rule.Reshape) moves.Add(new KeyValuePair<MapNode, string>(subject, t.Id));
 
             if (RelationNeedsTarget(rule.Relation))
             {
@@ -3526,7 +3529,7 @@ namespace TheCommonersMap
                 default: body = r.Relation; break;
             }
 
-            return subject + " " + must + " " + body + rows;
+            return subject + " " + must + " " + body + rows + (r.Reshape ? "  [reshapes]" : "");
         }
 
         private static TextBox NumBox(string value)
@@ -4398,6 +4401,8 @@ namespace TheCommonersMap
             scopeLine.Children.Add(toBox);
             scopeLine.Children.Add(new TextBlock { Text = "(0 = no limit)", Foreground = Brushes.Gray, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) });
             advEditor.Children.Add(scopeLine);
+            CheckBox reshapeBox = new CheckBox { Content = "Allow this rule to change the map structure (add/remove nodes and links)", Foreground = Brushes.White, Margin = new Thickness(0, 4, 0, 6) };
+            advEditor.Children.Add(reshapeBox);
 
             Action updateAdvUi = () =>
             {
@@ -4437,6 +4442,7 @@ namespace TheCommonersMap
                 countBox.Text = rule.Count.ToString();
                 fromBox.Text = rule.FromRow.ToString();
                 toBox.Text = rule.ToRow.ToString();
+                reshapeBox.IsChecked = rule.Reshape;
                 updateAdvUi();
             };
 
@@ -4448,6 +4454,7 @@ namespace TheCommonersMap
                     SubjectValue = pickerValueOf("subject"),
                     TargetKind = pickerKindOf("target"),
                     TargetValue = pickerValueOf("target"),
+                    Reshape = reshapeBox.IsChecked == true,
                     MustNot = mustBox.SelectedIndex == 1,
                     Relation = RelationCodes[Math.Max(0, relationBox.SelectedIndex)]
                 };
@@ -4580,9 +4587,6 @@ namespace TheCommonersMap
                 else if (tabs.SelectedItem == rowTab)
                 {
                     buildPool();
-                    RowRule rule = currentRule();
-                    if (rule != null)
-                        loadEditor(rule);
                 }
                 else if (tabs.SelectedItem == advTab)
                 {
@@ -4625,6 +4629,21 @@ namespace TheCommonersMap
                         return;
                     }
                     parsed[type.Id] = values;
+                }
+
+                int ai = advList.SelectedIndex;
+                if (ai >= 0 && ai < advWorking.Count)
+                {
+                    AdvancedRule editedAdv = readAdv();
+                    if (editedAdv == null) return;
+                    advWorking[ai] = editedAdv;
+                }
+                RowRule selectedRow = currentRule();
+                if (selectedRow != null)
+                {
+                    RowRule editedRow = readEditor();
+                    if (editedRow == null) return;
+                    working[working.IndexOf(selectedRow)] = editedRow;
                 }
 
                 if (!captureTagRules(true))

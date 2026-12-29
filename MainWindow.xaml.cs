@@ -2442,7 +2442,7 @@ namespace TheCommonersMap
             Button close = new Button { Content = "Close", Width = 80 };
 
             add.Click += (s2, e2) => EditCustomNodeType(null);
-            edit.Click += (s2, e2) => EditCustomNodeType(list.SelectedItem as CustomNodeTypeDefinition);
+            edit.Click += (s2, e2) => { EditCustomNodeType(list.SelectedItem as CustomNodeTypeDefinition); list.Items.Refresh(); };
             remove.Click += (s2, e2) =>
             {
                 CustomNodeTypeDefinition selected = list.SelectedItem as CustomNodeTypeDefinition;
